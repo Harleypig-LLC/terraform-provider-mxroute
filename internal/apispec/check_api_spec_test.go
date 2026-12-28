@@ -1,0 +1,265 @@
+// Package apispec tests bin/check-api-spec, the script that compares the
+// committed OpenAPI snapshot with the live one.
+package apispec
+
+import (
+	"bytes"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const (
+	snapshotSpec = "openapi: 3.0.3\ninfo:\n  title: Old\n"
+	changedSpec  = "openapi: 3.0.3\ninfo:\n  title: New\n"
+)
+
+// TestCheckAPISpec pins the exit-code contract callers rely on: 0 in sync,
+// 1 drift, 2 the check could not run.
+func TestCheckAPISpec(t *testing.T) {
+	// Fatal rather than Skip: a skipped run would read as a tested script.
+	for _, tool := range []string{"bash", "curl", "diff"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Fatalf("bin/check-api-spec needs %s: %v", tool, err)
+		}
+	}
+
+	srv := newSpecServer(t)
+
+	tests := []struct {
+		name string
+		url  string
+		args []string
+
+		// diffStub, when set, is a script that shadows the real diff.
+		diffStub         string
+		unwritableStdout bool
+
+		wantCode   int
+		wantStdout []string
+		wantStderr string
+	}{
+		{
+			name:       "in sync",
+			url:        srv.URL + "/same",
+			wantCode:   0,
+			wantStdout: []string{"in sync"},
+		},
+		{
+			name:       "drift",
+			url:        srv.URL + "/changed",
+			wantCode:   1,
+			wantStdout: []string{"\n-  title: Old\n", "\n+  title: New\n"},
+		},
+		{
+			name:       "missing file",
+			url:        "file://" + filepath.Join(t.TempDir(), "missing.yaml"),
+			wantCode:   2,
+			wantStderr: "fetch failed",
+		},
+		{
+			name:       "HTTP 404",
+			url:        srv.URL + "/not-found",
+			wantCode:   2,
+			wantStderr: "fetch failed",
+		},
+		{
+			name:       "redirect to a matching spec",
+			url:        srv.URL + "/redirect",
+			wantCode:   0,
+			wantStdout: []string{"in sync"},
+		},
+		{
+			name:       "empty response",
+			url:        srv.URL + "/empty",
+			wantCode:   2,
+			wantStderr: "empty response",
+		},
+		{
+			name:       "diff itself fails",
+			url:        srv.URL + "/changed",
+			diffStub:   "#!/bin/sh\nexit 2\n",
+			wantCode:   2,
+			wantStderr: "diff failed",
+		},
+		{
+			name:       "output is the snapshot",
+			url:        srv.URL + "/changed",
+			args:       []string{"-o", "api/openapi.yaml"},
+			wantCode:   2,
+			wantStderr: "refusing to overwrite the snapshot",
+		},
+		{
+			name:             "in sync with stdout unwritable",
+			url:              srv.URL + "/same",
+			unwritableStdout: true,
+			wantCode:         2,
+			wantStderr:       "cannot write to stdout",
+		},
+		{
+			name:             "help with stdout unwritable",
+			url:              srv.URL + "/same",
+			args:             []string{"--help"},
+			unwritableStdout: true,
+			wantCode:         2,
+			wantStderr:       "cannot write to stdout",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := newTree(t)
+			snapshot := filepath.Join(root, "api", "openapi.yaml")
+
+			path := os.Getenv("PATH")
+			if tt.diffStub != "" {
+				path = stubDiff(t, tt.diffStub) + string(os.PathListSeparator) + path
+			}
+
+			var stdout, stderr bytes.Buffer
+
+			cmd := exec.CommandContext(t.Context(), "bash", "bin/check-api-spec")
+			cmd.Args = append(cmd.Args, tt.args...)
+			cmd.Dir = root
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+
+			// A complete environment, so no proxy setting or ~/.curlrc from
+			// the host can redirect the fetch.
+			cmd.Env = []string{
+				"PATH=" + path,
+				"HOME=" + root,
+				"TMPDIR=" + t.TempDir(),
+				"MXROUTE_OPENAPI_URL=" + tt.url,
+			}
+
+			if tt.unwritableStdout {
+				// A read-only descriptor fails every write, and unlike
+				// /dev/full it exists outside Linux.
+				readOnly, err := os.Open(snapshot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer readOnly.Close()
+
+				cmd.Stdout = readOnly
+			}
+
+			var exitErr *exec.ExitError
+			if err := cmd.Run(); err != nil && !errors.As(err, &exitErr) {
+				t.Fatalf("run script: %v", err)
+			}
+
+			if got := cmd.ProcessState.ExitCode(); got != tt.wantCode {
+				t.Errorf("exit code = %d, want %d", got, tt.wantCode)
+			}
+
+			for _, want := range tt.wantStdout {
+				if !strings.Contains(stdout.String(), want) {
+					t.Errorf("stdout lacks %q", want)
+				}
+			}
+
+			if tt.wantCode == 2 && stdout.Len() > 0 {
+				t.Error("stdout is not empty for a check that could not run")
+			}
+
+			if !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Errorf("stderr lacks %q", tt.wantStderr)
+			}
+
+			if got := readFile(t, snapshot); got != snapshotSpec {
+				t.Errorf("snapshot was modified, now:\n%s", got)
+			}
+
+			if t.Failed() {
+				t.Logf("stdout:\n%s\nstderr:\n%s", &stdout, &stderr)
+			}
+		})
+	}
+}
+
+// newSpecServer serves each response the script has to tell apart.
+func newSpecServer(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/same", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(snapshotSpec))
+	})
+
+	mux.HandleFunc("/changed", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(changedSpec))
+	})
+
+	mux.HandleFunc("/empty", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/not-found", http.NotFound)
+	mux.Handle("/redirect", http.RedirectHandler("/same", http.StatusFound))
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+// newTree returns a repository root holding a copy of the real script and
+// its own snapshot; the script finds the snapshot relative to itself.
+func newTree(t *testing.T) string {
+	t.Helper()
+
+	root := t.TempDir()
+
+	for _, dir := range []string{"api", "bin"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	script := readFile(t, filepath.Join("..", "..", "bin", "check-api-spec"))
+
+	writeFile(t, filepath.Join(root, "bin", "check-api-spec"), script)
+	writeFile(t, filepath.Join(root, "api", "openapi.yaml"), snapshotSpec)
+
+	return root
+}
+
+// stubDiff returns a directory whose only entry is an executable diff.
+func stubDiff(t *testing.T, script string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "diff")
+
+	writeFile(t, stub, script)
+
+	if err := os.Chmod(stub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	return dir
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return string(data)
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

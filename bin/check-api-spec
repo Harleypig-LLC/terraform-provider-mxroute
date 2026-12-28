@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+#
+# Report whether api/openapi.yaml still matches the live MXroute spec.
+# Run with --help for usage and the exit codes callers rely on.
+
+set -euo pipefail
+
+usage() {
+  cat << 'USAGE'
+Usage: check-api-spec [-o FILE] [-h]
+
+Fetch the live MXroute OpenAPI spec and diff it against the committed
+snapshot, api/openapi.yaml. The snapshot is never modified.
+
+Options:
+  -o, --output FILE  also keep the fetched copy at FILE
+  -h, --help         show this help
+
+Environment:
+  MXROUTE_OPENAPI_URL  spec to fetch
+                       (default: https://api.mxroute.com/openapi.yaml)
+
+Exit codes:
+  0  in sync
+  1  drift; the unified diff (snapshot -> live) is on stdout
+  2  the check could not run; the reason is on stderr
+USAGE
+}
+
+#-----------------------------------------------------------------------------
+# Every failure goes through here: a bare `set -e` abort exits 1, which a
+# caller would read as drift.
+die() {
+  printf 'check-api-spec: %s\n' "$1" >&2
+  exit 2
+}
+
+#-----------------------------------------------------------------------------
+usage_error() {
+  printf 'check-api-spec: %s\n\n' "$1" >&2
+  usage >&2
+  exit 2
+}
+
+#-----------------------------------------------------------------------------
+output=''
+
+while (($#)); do
+  case $1 in
+    -o | --output)
+      [[ -n ${2:-} ]] || usage_error "$1 needs a file name"
+
+      output=$2
+      shift 2
+      ;;
+
+    -h | --help)
+      usage || die 'cannot write to stdout'
+      exit 0
+      ;;
+
+    *) usage_error "unknown argument: $1" ;;
+  esac
+done
+
+url=${MXROUTE_OPENAPI_URL:-https://api.mxroute.com/openapi.yaml}
+
+repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) \
+  || die 'cannot locate the repository root'
+
+snapshot=$repo_root/api/openapi.yaml
+
+[[ -f $snapshot && -r $snapshot ]] \
+  || die "snapshot missing or unreadable: $snapshot"
+
+[[ ! $output -ef $snapshot ]] \
+  || die "refusing to overwrite the snapshot: $output"
+
+fetched=$(mktemp) || die 'cannot create a temporary file'
+
+trap 'rm -f -- "$fetched"' EXIT
+
+# --location, because --fail lets a 3xx through and its body would be diffed.
+curl -fsS --location --max-time 30 --output "$fetched" -- "$url" \
+  || die "fetch failed: $url"
+
+[[ -s $fetched ]] || die "empty response: $url"
+
+if [[ -n $output ]]; then
+  # Not cp: that would carry over mktemp's 0600 mode.
+  cat -- "$fetched" > "$output" || die "cannot write: $output"
+fi
+
+diff_status=0
+
+diff -u --label api/openapi.yaml --label "$url" -- "$snapshot" "$fetched" \
+  || diff_status=$?
+
+case $diff_status in
+  0)
+    printf 'in sync: api/openapi.yaml matches %s\n' "$url" \
+      || die 'cannot write to stdout'
+    ;;
+
+  1) exit 1 ;;
+
+  *) die "diff failed (exit $diff_status)" ;;
+esac

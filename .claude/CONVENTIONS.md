@@ -81,17 +81,26 @@ work (auditing schemas, adding/refining a resource, an `info.version` bump
 rumor) by **diffing the two files** — never by comparing `info.version`
 strings. Upstream can change a path, request body, or `required` array without
 bumping the version, so a matching version number does not prove the specs
-agree; only a byte-level diff does:
+agree; only a byte-level diff does. The agent does this through the
+`api-spec-check` skill, which runs the script that fetches the live spec and
+diffs it:
 
 ```sh
-curl -sS https://api.mxroute.com/openapi.yaml -o /tmp/mxroute-openapi.yaml
-diff -u api/openapi.yaml /tmp/mxroute-openapi.yaml
+bin/check-api-spec
 ```
 
-No output → in sync. Any diff → the API changed: update the affected
+Exit `0` → in sync. Exit `2` → the check could not run, which says nothing
+about the API. Exit `1` → the API changed: update the affected
 resources/schemas and `API-MAPPING.md`, then replace `api/openapi.yaml` with
-the fetched copy and commit it **in the same change** as the code it drives.
-See [`api/README.md`](../api/README.md).
+the fetched copy (`bin/check-api-spec -o FILE` keeps one) and commit it **in
+the same change** as the code it drives. See
+[`api/README.md`](../api/README.md).
+
+**Every repo status report runs this check.** It is the integrity guard this
+repo adds to the `repo-status` skill: whenever a status of this repo is
+requested, run the `api-spec-check` skill after the last step of `repo-status`
+and add the **API spec** row — in sync, drift, or not read. A status report
+without that row is incomplete.
 
 ## Resource conventions
 

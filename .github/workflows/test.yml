@@ -37,6 +37,9 @@ jobs:
           cache: true
       - run: go mod download
       - run: go build -v .
+      # Unit tests, credential-free: without TF_ACC every acceptance test
+      # skips itself.
+      - run: go test -cover ./...
       - name: Run linters
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
