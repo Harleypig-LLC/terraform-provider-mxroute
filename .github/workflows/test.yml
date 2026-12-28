@@ -146,9 +146,12 @@ jobs:
       # No MXROUTE credentials or test domain, for the reason given in the
       # Terraform job above. `tofu version` fails the step when tofu is
       # missing: with an empty TF_ACC_TERRAFORM_PATH the test framework would
-      # quietly use a Terraform binary instead.
+      # quietly use a Terraform binary instead. The host is required: the
+      # framework also offers the provider under the legacy "-" namespace,
+      # which OpenTofu accepts only on its own registry host.
       - env:
           TF_ACC: "1"
+          TF_ACC_PROVIDER_HOST: registry.opentofu.org
         run: |
           tofu version
           TF_ACC_TERRAFORM_PATH="$(command -v tofu)" go test -v -cover ./internal/provider/
