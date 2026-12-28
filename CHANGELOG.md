@@ -12,6 +12,17 @@ ENHANCEMENTS:
   being changed in the panel or by another Terraform run, the error now says
   so and what to do.
 
+BUG FIXES:
+
+* provider: a request that is rate limited (HTTP 429) is now retried even when
+  the response does not carry MXroute's own error code, for example when a
+  proxy in front of the API answers with an empty or HTML page. Previously it
+  failed at once.
+* provider: a rate-limited response that says to wait 0 seconds, or gives a
+  reset time already past, no longer uses up all the retries at once. The
+  provider now waits longer before each retry, starting at 1 second, or 10
+  seconds each time for a domain add or remove.
+
 NOTES:
 
 * The provider has been reviewed against the MXroute API spec as served on

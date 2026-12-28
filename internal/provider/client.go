@@ -117,8 +117,8 @@ type APIError struct {
 	// Field names the offending input on a validation error; empty otherwise.
 	Field string
 	// RetryAfter is the delay before retrying a RATE_LIMITED request, taken
-	// from the Retry-After / X-RateLimit-Reset headers, or negative when the
-	// response gives no usable hint (rateLimitWait then backs off
+	// from the Retry-After / X-RateLimit-Reset headers, or not positive when
+	// the response gives no usable hint (rateLimitWait then backs off
 	// exponentially); a domain change without a Retry-After gets at least
 	// domainChangeCooldown. Zero for non-rate-limit errors.
 	RetryAfter time.Duration
@@ -194,8 +194,9 @@ func pathSeg(s string) string {
 // "/domains" or "/domains/example.com/email-accounts"). When body is
 // non-nil it is JSON-encoded as the request body; when out is non-nil the
 // envelope's data field is unmarshaled into it. A success:false envelope,
-// or a non-2xx status with no envelope, is returned as an *APIError;
-// transport and decoding problems are returned as wrapped errors.
+// a non-2xx status with an empty body, or any 429 without an envelope is
+// returned as an *APIError; transport and decoding problems are returned as
+// wrapped errors.
 //
 // A RATE_LIMITED (429) response is retried up to maxRateLimitRetries times,
 // waiting the interval the response advertises (Retry-After /
@@ -276,13 +277,13 @@ func isDomainChange(method, path string) bool {
 
 // rateLimitWait returns how long to wait before retrying a rate-limited
 // request on the given zero-based attempt. hintedWait is the server-advertised
-// delay (>= 0) from retryAfterFromHeaders, or negative when the response gave
+// delay from retryAfterFromHeaders, or not positive when the response gave
 // no usable hint — in which case an exponential backoff (defaultRetryDelay
 // doubling each attempt: 1s, 2s, 4s, …) is used instead of a flat delay. The
 // result is capped at maxRetryWait.
 func rateLimitWait(attempt int, hintedWait time.Duration) time.Duration {
 	wait := hintedWait
-	if wait < 0 {
+	if wait <= 0 {
 		wait = defaultRetryDelay << attempt
 	}
 
@@ -333,37 +334,22 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 			return nil
 		}
 
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			Code:       errCodeServer,
-			Message:    http.StatusText(resp.StatusCode),
-		}
+		return newAPIError(resp, isDomainChange(method, path), nil)
 	}
 
 	var env envelope
 
 	if err := json.Unmarshal(raw, &env); err != nil {
+		// A proxy in front of the API can rate limit with a page of its own.
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return newAPIError(resp, isDomainChange(method, path), nil)
+		}
+
 		return fmt.Errorf("decoding response envelope (%s %s, HTTP %d): %w", method, path, resp.StatusCode, err)
 	}
 
 	if !env.Success {
-		apiErr := &APIError{
-			StatusCode: resp.StatusCode,
-			Code:       errCodeServer,
-			Message:    http.StatusText(resp.StatusCode),
-		}
-
-		if env.Error != nil {
-			apiErr.Code = env.Error.Code
-			apiErr.Message = env.Error.Message
-			apiErr.Field = env.Error.Field
-		}
-
-		if apiErr.Code == errCodeRateLimited {
-			apiErr.RetryAfter = retryAfterFromHeaders(resp.Header, isDomainChange(method, path))
-		}
-
-		return apiErr
+		return newAPIError(resp, isDomainChange(method, path), env.Error)
 	}
 
 	if out != nil && len(env.Data) > 0 {
@@ -375,27 +361,59 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 	return nil
 }
 
+// newAPIError builds the *APIError for a failed response. envErr is the
+// envelope's error object, or nil when the response had none; the HTTP status
+// supplies whatever it leaves out.
+func newAPIError(resp *http.Response, domainChange bool, envErr *envelopeError) *APIError {
+	apiErr := &APIError{
+		StatusCode: resp.StatusCode,
+		Code:       errCodeServer,
+		Message:    http.StatusText(resp.StatusCode),
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		apiErr.Code = errCodeRateLimited
+	}
+
+	if envErr != nil {
+		apiErr.Message = envErr.Message
+		apiErr.Field = envErr.Field
+
+		if envErr.Code != "" {
+			apiErr.Code = envErr.Code
+		}
+	}
+
+	if apiErr.Code == errCodeRateLimited {
+		apiErr.RetryAfter = retryAfterFromHeaders(resp.Header, domainChange)
+	}
+
+	return apiErr
+}
+
 // retryAfterFromHeaders derives the wait before retrying a rate-limited
 // request from the response headers, preferring Retry-After (seconds) then
-// X-RateLimit-Reset (a Unix timestamp). It returns a negative duration when
-// the response carries no usable hint, signaling the caller (rateLimitWait) to
-// apply its own exponential backoff.
+// X-RateLimit-Reset (a Unix timestamp). It returns a duration that is not
+// positive when the response carries no usable hint, signaling the caller
+// (rateLimitWait) to apply its own exponential backoff. A Retry-After of 0 or
+// a reset already past is no hint: taken literally on every retry, it would
+// spend them all at once.
 //
 // X-RateLimit-Reset describes the general API allowance, not the domain-change
 // cooldown, so without a Retry-After a domain change waits at least
 // domainChangeCooldown.
 func retryAfterFromHeaders(h http.Header, domainChange bool) time.Duration {
 	if ra := h.Get("Retry-After"); ra != "" {
-		if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
 			return time.Duration(secs) * time.Second
 		}
 	}
 
-	wait := time.Duration(-1)
+	var wait time.Duration
 
 	if reset := h.Get("X-RateLimit-Reset"); reset != "" {
 		if ts, err := strconv.ParseInt(reset, 10, 64); err == nil {
-			wait = max(time.Until(time.Unix(ts, 0)), 0)
+			wait = time.Until(time.Unix(ts, 0))
 		}
 	}
 

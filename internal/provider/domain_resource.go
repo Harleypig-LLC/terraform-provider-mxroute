@@ -55,7 +55,8 @@ func (r *DomainResource) Metadata(ctx context.Context, req resource.MetadataRequ
 
 func (r *DomainResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a mail domain on the MXroute account. MXroute exposes no in-place update for a domain, so changing `domain` replaces the resource.",
+		MarkdownDescription: "Manages a mail domain on the MXroute account. MXroute exposes no in-place update for a domain, so changing `domain` replaces the resource.\n\n" +
+			"MXroute allows one domain add or remove every 10 seconds per account on each server. The provider makes these changes one at a time, and waits and retries when MXroute says it is too soon, so allow about 10 seconds for each domain you add or remove. Replacing a domain does both.",
 		Attributes: map[string]schema.Attribute{
 			"domain": requiredReplaceString("The domain name to host mail for (e.g. `example.com`)."),
 			"mail_hosting": schema.BoolAttribute{

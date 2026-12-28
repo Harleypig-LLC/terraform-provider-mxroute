@@ -1,12 +1,22 @@
 package provider
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
@@ -151,4 +161,128 @@ resource "mxroute_domain" "test" {
   mail_hosting = %[2]t
 }
 `, domain, mailHosting)
+}
+
+// TestDomainResourceCooldown creates and deletes a domain right after another
+// domain change, so MXroute answers 429 to the first try of each.
+func TestDomainResourceCooldown(t *testing.T) {
+	const domain = "example.com"
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+
+		var requests []string
+
+		nextChange := time.Now().Add(domainChangeCooldown)
+		exists := false
+
+		// tooSoon answers 429 while the cooldown runs, and restarts it
+		// otherwise.
+		tooSoon := func(w http.ResponseWriter) bool {
+			if wait := time.Until(nextChange); wait > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)))
+				writeRateLimited(w)
+
+				return true
+			}
+
+			nextChange = time.Now().Add(domainChangeCooldown)
+
+			return false
+		}
+
+		r := &DomainResource{client: newFakeClockClient(func(w http.ResponseWriter, req *http.Request) {
+			requests = append(requests, req.Method+" "+req.URL.Path)
+
+			switch req.Method {
+			case http.MethodPost:
+				var body createDomainRequest
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Domain != domain {
+					t.Errorf("create body: domain %q, error %v", body.Domain, err)
+				}
+
+				if tooSoon(w) {
+					return
+				}
+
+				exists = true
+
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"success":true,"data":{}}`))
+
+			case http.MethodDelete:
+				if tooSoon(w) {
+					return
+				}
+
+				exists = false
+
+				w.WriteHeader(http.StatusNoContent)
+
+			default:
+				_, _ = fmt.Fprintf(w, `{"success":true,"data":{"domain":%q,"mail_hosting":true,"ssl_enabled":false,"pointers":[]}}`, domain)
+			}
+		})}
+
+		var schemaResp fwresource.SchemaResponse
+		r.Schema(ctx, fwresource.SchemaRequest{}, &schemaResp)
+
+		empty := tftypes.NewValue(schemaResp.Schema.Type().TerraformType(ctx), nil)
+		plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: empty}
+
+		if diags := plan.Set(ctx, &DomainResourceModel{
+			Domain:      types.StringValue(domain),
+			MailHosting: types.BoolUnknown(),
+			SSLEnabled:  types.BoolUnknown(),
+			Pointers:    types.ListUnknown(types.StringType),
+			ID:          types.StringUnknown(),
+		}); diags.HasError() {
+			t.Fatalf("building the plan: %v", diags)
+		}
+
+		start := time.Now()
+
+		createResp := fwresource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: empty}}
+		r.Create(ctx, fwresource.CreateRequest{Plan: plan}, &createResp)
+
+		if createResp.Diagnostics.HasError() {
+			t.Fatalf("create: %v", createResp.Diagnostics)
+		}
+
+		if got := time.Since(start); got != domainChangeCooldown {
+			t.Errorf("create took %v, want %v", got, domainChangeCooldown)
+		}
+
+		var state DomainResourceModel
+		if diags := createResp.State.Get(ctx, &state); diags.HasError() {
+			t.Fatalf("reading the created state: %v", diags)
+		}
+
+		if !exists || state.ID.ValueString() != domain {
+			t.Errorf("after create: exists = %t, id = %v; want true, %q", exists, state.ID, domain)
+		}
+
+		deleteResp := fwresource.DeleteResponse{State: createResp.State}
+		r.Delete(ctx, fwresource.DeleteRequest{State: createResp.State}, &deleteResp)
+
+		if deleteResp.Diagnostics.HasError() {
+			t.Fatalf("delete: %v", deleteResp.Diagnostics)
+		}
+
+		if got, want := time.Since(start), 2*domainChangeCooldown; got != want {
+			t.Errorf("create and delete took %v, want %v", got, want)
+		}
+
+		if exists {
+			t.Error("the domain still exists after delete")
+		}
+
+		want := []string{
+			"POST /domains", "POST /domains", "GET /domains/" + domain,
+			"DELETE /domains/" + domain, "DELETE /domains/" + domain,
+		}
+		if !slices.Equal(requests, want) {
+			t.Errorf("requests = %q, want %q", requests, want)
+		}
+	})
 }

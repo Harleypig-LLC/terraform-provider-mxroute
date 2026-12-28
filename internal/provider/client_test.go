@@ -209,26 +209,23 @@ func TestDoMapsAllErrorCodes(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.code, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				// Retry-After 0 keeps the RATE_LIMITED retries instant.
-				w.Header().Set("Retry-After", "0")
-				w.WriteHeader(tc.status)
-				_, _ = fmt.Fprintf(w, `{"success":false,"error":{"code":%q,"message":"boom"}}`, tc.code)
-			}))
-			defer srv.Close()
+			synctest.Test(t, func(t *testing.T) {
+				client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprintf(w, `{"success":false,"error":{"code":%q,"message":"boom"}}`, tc.code)
+				})
 
-			client := newTestClient(srv)
+				err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
 
-			err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) {
+					t.Fatalf("error = %v (%T), want *APIError", err, err)
+				}
 
-			var apiErr *APIError
-			if !errors.As(err, &apiErr) {
-				t.Fatalf("error = %v (%T), want *APIError", err, err)
-			}
-
-			if apiErr.Code != tc.code || apiErr.StatusCode != tc.status {
-				t.Errorf("got code=%q status=%d, want code=%q status=%d", apiErr.Code, apiErr.StatusCode, tc.code, tc.status)
-			}
+				if apiErr.Code != tc.code || apiErr.StatusCode != tc.status {
+					t.Errorf("got code=%q status=%d, want code=%q status=%d", apiErr.Code, apiErr.StatusCode, tc.code, tc.status)
+				}
+			})
 		})
 	}
 }
@@ -240,9 +237,8 @@ func TestDoRetriesOnRateLimit(t *testing.T) {
 		calls++
 
 		if calls == 1 {
-			w.Header().Set("Retry-After", "0")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"success":false,"error":{"code":"RATE_LIMITED","message":"slow down"}}`))
+			w.Header().Set("Retry-After", "1")
+			writeRateLimited(w)
 
 			return
 		}
@@ -270,30 +266,101 @@ func TestDoRetriesOnRateLimit(t *testing.T) {
 	}
 }
 
+// A Retry-After of 0 on every response must not use up the retries at once.
 func TestDoRateLimitExhausted(t *testing.T) {
-	var calls int
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		w.Header().Set("Retry-After", "0")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"success":false,"error":{"code":"RATE_LIMITED","message":"nope"}}`))
-	}))
-	defer srv.Close()
+		client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
 
-	client := newTestClient(srv)
+			w.Header().Set("Retry-After", "0")
+			writeRateLimited(w)
+		})
 
-	err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
-	if !IsRateLimited(err) {
-		t.Fatalf("want RATE_LIMITED after exhausting retries, got %v", err)
+		start := time.Now()
+
+		err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+		if !IsRateLimited(err) {
+			t.Fatalf("want RATE_LIMITED after exhausting retries, got %v", err)
+		}
+
+		if calls != maxRateLimitRetries+1 {
+			t.Errorf("calls = %d, want %d (initial + retries)", calls, maxRateLimitRetries+1)
+		}
+
+		if got, want := time.Since(start), 7*defaultRetryDelay; got != want {
+			t.Errorf("retries took %v, want %v (1s, 2s, 4s)", got, want)
+		}
+
+		if strings.Contains(err.Error(), "domain add or remove") {
+			t.Errorf("error %q names the domain limit on another endpoint", err)
+		}
+	})
+}
+
+// A proxy in front of the API can answer 429 without the API's envelope.
+func TestDoRetriesRateLimitWithoutErrorCode(t *testing.T) {
+	bodies := []struct {
+		name string
+		body string
+	}{
+		{"empty", ""},
+		{"HTML", "<html><body>429 Too Many Requests</body></html>"},
+		{"foreign JSON", `{"message":"slow down"}`},
+		{"JSON of another shape", `{"error":"slow down"}`},
+		{"envelope without a code", `{"success":false,"error":{"message":"slow down"}}`},
 	}
 
-	if calls != maxRateLimitRetries+1 {
-		t.Errorf("calls = %d, want %d (initial + retries)", calls, maxRateLimitRetries+1)
+	requests := []struct {
+		method     string
+		path       string
+		retryAfter string
+		want       time.Duration
+	}{
+		{http.MethodGet, "/domains", "7", 7 * time.Second},
+		{http.MethodPost, "/domains", "", domainChangeCooldown},
 	}
 
-	if strings.Contains(err.Error(), "domain add or remove") {
-		t.Errorf("error %q names the domain limit on another endpoint", err)
+	for _, body := range bodies {
+		for _, req := range requests {
+			t.Run(body.name+" "+req.method, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var calls int
+
+					client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+						calls++
+
+						if calls > 1 {
+							w.WriteHeader(http.StatusNoContent)
+
+							return
+						}
+
+						if req.retryAfter != "" {
+							w.Header().Set("Retry-After", req.retryAfter)
+						}
+
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(body.body))
+					})
+
+					start := time.Now()
+
+					if err := client.Do(t.Context(), req.method, req.path, nil, nil); err != nil {
+						t.Fatalf("Do returned error after a retryable 429: %v", err)
+					}
+
+					if calls != 2 {
+						t.Errorf("calls = %d, want 2 (one 429 then one success)", calls)
+					}
+
+					if got := time.Since(start); got != req.want {
+						t.Errorf("waited %v, want %v", got, req.want)
+					}
+				})
+			})
+		}
 	}
 }
 
@@ -323,7 +390,7 @@ func TestRateLimitWait(t *testing.T) {
 		want    time.Duration
 	}{
 		{"server hint honored", 0, 5 * time.Second, 5 * time.Second},
-		{"server hint of zero retries instantly", 2, 0, 0},
+		{"server hint of zero backs off instead", 2, 0, 4 * defaultRetryDelay},
 		{"server hint capped at max", 0, 5 * time.Minute, maxRetryWait},
 		{"no hint backs off exponentially (attempt 0)", 0, -1, defaultRetryDelay},
 		{"no hint backs off exponentially (attempt 1)", 1, -1, 2 * defaultRetryDelay},
@@ -347,6 +414,11 @@ type handlerTransport struct {
 }
 
 func (h handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A real server never hands its handler a nil body.
+	if req.Body == nil {
+		req.Body = http.NoBody
+	}
+
 	rec := httptest.NewRecorder()
 	h.handler.ServeHTTP(rec, req)
 
@@ -396,6 +468,14 @@ func TestDoRateLimitRetryWait(t *testing.T) {
 		{"pointer add keeps the default backoff", http.MethodPost, pointers, "", 0, defaultRetryDelay},
 		{"pointer remove keeps the default backoff", http.MethodDelete, pointer, "", 0, defaultRetryDelay},
 		{"domain read keeps the default backoff", http.MethodGet, domain, "", 0, defaultRetryDelay},
+		{"zero Retry-After on a domain add waits out the cooldown", http.MethodPost, domains, "0", 0, domainChangeCooldown},
+		{"zero Retry-After elsewhere backs off", http.MethodPost, pointers, "0", 0, defaultRetryDelay},
+		{"negative Retry-After on a domain add waits out the cooldown", http.MethodPost, domains, "-5", 0, domainChangeCooldown},
+		{"negative Retry-After falls through to the reset", http.MethodGet, domain, "-5", 20 * time.Second, 20 * time.Second},
+		{"non-numeric Retry-After on a domain add waits out the cooldown", http.MethodPost, domains, "soon", 0, domainChangeCooldown},
+		{"non-numeric Retry-After falls through to the reset", http.MethodGet, domain, "soon", 20 * time.Second, 20 * time.Second},
+		{"reset is honored outside domain changes", http.MethodPost, pointers, "", 20 * time.Second, 20 * time.Second},
+		{"reset already past backs off outside domain changes", http.MethodPost, pointers, "", -5 * time.Second, defaultRetryDelay},
 	}
 
 	for _, tt := range tests {
