@@ -167,9 +167,41 @@ the fix is usually a patch bump here.
 - **Docs:** `tfplugindocs` via `go generate`, kept current. `make generate`
   needs a **real** terraform on `PATH` — the docker-wrapped `terraform` fails
   its `terraform fmt -recursive ../examples/` step with `No file or directory
-  at ../examples` (the wrapper only mounts the tool's cwd). Run it with the
-  cached binary, e.g. `PATH="$HOME/.cache/tf-acc:$PATH" make generate`. (Same
-  wrapper caveat as `make testacc`; see [TESTS.md](TESTS.md).)
+  at ../examples` (the wrapper only mounts the tool's cwd). Run it as *A real
+  Terraform binary* below gives it. (Same wrapper caveat as `make testacc`;
+  see [TESTS.md](TESTS.md).)
+
+### A real Terraform binary
+
+`make generate` and the acceptance tests need the real Terraform program, 1.11
+or newer, and not a docker wrapper. It is kept in
+`${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc`. **Nothing creates or refills that
+folder**: fill it by hand on a new machine, and again after the cache is
+cleared. Download the official release zip for the platform, check it against
+the release's `SHA256SUMS`, and unzip it into the folder:
+
+```sh
+version=1.14.9
+platform=linux_amd64
+release="https://releases.hashicorp.com/terraform/$version"
+dest="${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc"
+
+cd "$(mktemp -d)" &&
+  curl -fsSLO "$release/terraform_${version}_$platform.zip" &&
+  curl -fsSLO "$release/terraform_${version}_SHA256SUMS" &&
+  sha256sum --ignore-missing -c "terraform_${version}_SHA256SUMS" &&
+  mkdir -p "$dest" &&
+  unzip -o "terraform_${version}_$platform.zip" terraform -d "$dest"
+```
+
+Then, from the repository root:
+
+```sh
+PATH="${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc:$PATH" make generate
+```
+
+With the folder empty or missing, that command does not say so: it uses
+whatever `terraform` comes next on `PATH`.
 
 ## Merge policy & versioning
 

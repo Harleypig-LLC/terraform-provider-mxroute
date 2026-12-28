@@ -41,6 +41,13 @@ go test ./...      # unit (credential-free)
 make testacc       # acceptance (TF_ACC=1; needs `. bin/set_env` from harleydev)
 ```
 
+The acceptance suite needs a real Terraform binary, which is provisioned by
+hand: see *A real Terraform binary* in [CONVENTIONS.md](CONVENTIONS.md) for
+the folder and the steps. The runner below defaults to
+`$HOME/.cache/tf-acc/terraform` and does not read `XDG_CACHE_HOME`, so when
+that variable points anywhere else, set `TF_ACC_TERRAFORM_PATH` to the
+binary's full path.
+
 For the acceptance suite, prefer harleydev's
 **`bin/mxroute-provider-testacc`** over a bare `make testacc`: it bakes in the
 run-mechanics — a **real** terraform binary via `TF_ACC_TERRAFORM_PATH` (the
