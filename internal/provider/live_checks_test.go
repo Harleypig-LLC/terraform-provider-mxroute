@@ -67,8 +67,8 @@ type liveConfig struct {
 }
 
 // liveCheckOffline applies every guard that needs no confirmation: it refuses
-// under CI, on a name that is not an ephemeral e2e one, and on a missing
-// credential, which it names without its value.
+// under CI, on a name that is not an ephemeral e2e one, and on a missing or
+// padded credential, which it names without its value.
 func liveCheckOffline(getenv func(string) string) (liveConfig, error) {
 	cfg := liveConfig{
 		domain:   getenv("MXROUTE_TEST_DOMAIN"),
@@ -94,6 +94,12 @@ func liveCheckOffline(getenv func(string) string) (liveConfig, error) {
 	} {
 		if credential.value == "" {
 			return liveConfig{}, fmt.Errorf("%s is not set", credential.name)
+		}
+
+		// Go trims header values, so a server would echo the trimmed one, which
+		// the masker does not know.
+		if credential.value != strings.TrimSpace(credential.value) {
+			return liveConfig{}, fmt.Errorf("%s starts or ends with white space; remove it", credential.name)
 		}
 	}
 
@@ -173,7 +179,7 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 	// SIGPIPE is here because Go otherwise dies on a write to a closed
 	// output, before any cleanup.
 	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+		syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 	defer stop()
 
 	p := newLiveProbe(cfg, baseURL, out)
@@ -236,6 +242,16 @@ func newMasker(cfg liveConfig) *masker {
 	m.addSecret(cfg.username)
 	m.addSecret(cfg.apiKey)
 
+	// A "reseller|user" username is two names, and either may appear alone.
+	for part := range strings.SplitSeq(cfg.username, "|") {
+		m.addSecret(strings.TrimSpace(part))
+	}
+
+	// So may the first label of the server name. It can be an ordinary word, so
+	// it is masked only where it stands alone.
+	label, _, _ := strings.Cut(cfg.server, ".")
+	m.addPattern(label, maskSecret, `\b`+regexp.QuoteMeta(label)+`\b`)
+
 	return m
 }
 
@@ -248,17 +264,21 @@ func (m *masker) markTestDomain(text string) string {
 	return m.testDomain.ReplaceAllLiteralString(text, testDomainMark)
 }
 
-// add masks value in any letter case. Entries stay longest first, so that one
-// value inside another cannot leave the rest of it readable.
+// add masks value in any letter case, wherever it appears.
 func (m *masker) add(value, label string) {
 	value = m.markTestDomain(value)
+	m.addPattern(value, label, regexp.QuoteMeta(value))
+}
 
+// addPattern masks what pattern matches, which is value. Entries stay longest
+// first, so that one value inside another cannot leave the rest of it readable.
+func (m *masker) addPattern(value, label, pattern string) {
 	if value == "" || value == testDomainMark ||
 		slices.ContainsFunc(m.entries, func(e maskEntry) bool { return e.value == value }) {
 		return
 	}
 
-	m.entries = append(m.entries, maskEntry{value, label, regexp.MustCompile("(?i)" + regexp.QuoteMeta(value))})
+	m.entries = append(m.entries, maskEntry{value, label, regexp.MustCompile("(?i)" + pattern)})
 	slices.SortStableFunc(m.entries, func(a, b maskEntry) int { return cmp.Compare(len(b.value), len(a.value)) })
 }
 
@@ -344,7 +364,7 @@ const liveNamesFile = "names"
 // still be able to write while it cleans up. A lost output or file is an
 // error, but only once in is exhausted.
 func runLiveFilter(getenv func(string) string, in io.Reader, out io.Writer) error {
-	signal.Ignore(syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 
 	m := newMasker(liveConfig{
 		domain:   getenv("MXROUTE_TEST_DOMAIN"),

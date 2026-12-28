@@ -81,9 +81,11 @@ type fakeMXroute struct {
 	extraListed []string
 
 	// lateAdds has an add drop the connection and take effect this much
-	// later; appearAt holds those on their way.
-	lateAdds time.Duration
-	appearAt map[string]time.Time
+	// later; appearAt holds those on their way. With lateStatus set, the add is
+	// answered with that status and a failed envelope instead.
+	lateAdds   time.Duration
+	lateStatus int
+	appearAt   map[string]time.Time
 
 	// conflict answers an add with 409 and leaves the name on the account,
 	// as if someone else had just added it.
@@ -234,6 +236,12 @@ func (f *fakeMXroute) changeDomain(w http.ResponseWriter, r *http.Request, name 
 	if r.Method == http.MethodPost && f.lateAdds > 0 {
 		f.appearAt[name] = f.now.Add(f.lateAdds)
 
+		if f.lateStatus != 0 {
+			f.fail(w, r, f.lateStatus, "SERVER_ERROR", nil)
+
+			return
+		}
+
 		panic(http.ErrAbortHandler)
 	}
 
@@ -342,6 +350,10 @@ func TestLiveCheckGuards(t *testing.T) {
 		"no server":            {map[string]string{"MXROUTE_SERVER": ""}, "MXROUTE_SERVER is not set"},
 		"no username":          {map[string]string{"MXROUTE_USERNAME": ""}, "MXROUTE_USERNAME is not set"},
 		"no key":               {map[string]string{"MXROUTE_API_KEY": ""}, "MXROUTE_API_KEY is not set"},
+		"space after server":   {map[string]string{"MXROUTE_SERVER": fakeServer + " "}, "MXROUTE_SERVER starts or ends with white space"},
+		"tab before username":  {map[string]string{"MXROUTE_USERNAME": "\t" + fakeUsername}, "MXROUTE_USERNAME starts or ends with white space"},
+		"space before key":     {map[string]string{"MXROUTE_API_KEY": " " + fakeAPIKey}, "MXROUTE_API_KEY starts or ends with white space"},
+		"newline after key":    {map[string]string{"MXROUTE_API_KEY": fakeAPIKey + "\n"}, "MXROUTE_API_KEY starts or ends with white space"},
 		"not confirmed":        {map[string]string{liveConfirmEnv: ""}, "not confirmed"},
 		"other confirmation":   {map[string]string{liveConfirmEnv: "e2e-other.harleydev.com"}, "not confirmed"},
 	}
@@ -802,7 +814,7 @@ func TestLiveCheck_cleansUpOnSignal(t *testing.T) {
 		t.Skip("windows cannot send these signals")
 	}
 
-	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE} {
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE} {
 		t.Run(sig.String(), func(t *testing.T) { testLiveCheckSignal(t, sig) })
 	}
 }
@@ -885,24 +897,59 @@ func TestLiveCheck_errorsAreMasked(t *testing.T) {
 	assertNoSecrets(t, out.String()+err.Error())
 }
 
-// TestLiveCheck_lateAdd covers an add whose answer is lost and that takes
+// TestLiveCheck_lateAdd covers an add that gets no clear answer and takes
 // effect after the first listing: the cleanup must not confirm too early.
 func TestLiveCheck_lateAdd(t *testing.T) {
 	t.Parallel()
 
-	fake := newFakeMXroute()
-	fake.lateAdds = 15 * time.Second
-	p, out := fake.probe(t)
+	// A status of 0 drops the connection.
+	for _, status := range []int{0, http.StatusOK, http.StatusRequestTimeout, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Parallel()
 
-	if err := p.run(t.Context(), p.checkPassword); err == nil {
-		t.Error("a check whose add got no answer returned no error")
+			fake := newFakeMXroute()
+			fake.lateAdds = 15 * time.Second
+			fake.lateStatus = status
+			p, out := fake.probe(t)
+
+			if err := p.run(t.Context(), p.checkPassword); err == nil {
+				t.Error("a check whose add got no clear answer returned no error")
+			}
+
+			assertLateAddRemoved(t, fake, out)
+		})
 	}
+}
+
+func assertLateAddRemoved(t *testing.T, fake *fakeMXroute, out *bytes.Buffer) {
+	t.Helper()
 
 	if len(fake.appearAt) > 0 {
 		t.Error("the cleanup ended before the late add took effect")
 	}
 
 	assertOutput(t, out, "watching for 30s", "remove "+fakeLiveDomain+" -> HTTP 204", "cleanup: confirmed")
+}
+
+// TestLiveCheck_spamLateAdd covers an add by Terraform that takes effect after
+// the spam tests have ended.
+func TestLiveCheck_spamLateAdd(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeMXroute()
+	fake.appearAt[fakeLiveDomain] = fake.now.Add(15 * time.Second)
+	p, out := fake.probe(t)
+	p.dir = t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(p.dir, "spam.log"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.finishSpam(); err == nil {
+		t.Error("an empty test log returned no error")
+	}
+
+	assertLateAddRemoved(t, fake, out)
 }
 
 // TestLiveCheck_malformedNames covers listed names that end in the test domain
@@ -1079,6 +1126,30 @@ func TestMasker_encodings(t *testing.T) {
 	// The username starts the server name; neither may leave a part behind.
 	if got := m.apply("heron at heron.fake.test"); got != "[redacted] at [redacted]" {
 		t.Errorf("masked = %q", got)
+	}
+}
+
+// TestMasker_parts covers the parts of a credential that may appear alone: each
+// half of the username, and the short server name as a word of its own.
+func TestMasker_parts(t *testing.T) {
+	t.Parallel()
+
+	m := newMasker(liveConfig{domain: fakeLiveDomain, server: "mail.fake.test", username: "heron|quartz", apiKey: fakeAPIKey})
+
+	cases := map[string]string{
+		"user heron|quartz":              "user [redacted]",
+		"user quartz of heron":           "user [redacted] of [redacted]",
+		"/home/quartz/x":                 "/home/[redacted]/x",
+		"on mail.fake.test":              "on [redacted]",
+		`{"host":"Mail"}`:                `{"host":"[redacted]"}`,
+		"POST /domains/x/email-accounts": "POST /domains/x/email-accounts",
+		"create mailbox pwprobe64":       "create mailbox pwprobe64",
+	}
+
+	for text, want := range cases {
+		if got := m.apply(text); got != want {
+			t.Errorf("%q masked to %q, want %q", text, got, want)
+		}
 	}
 }
 

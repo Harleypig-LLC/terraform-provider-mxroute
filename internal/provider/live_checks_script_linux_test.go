@@ -15,7 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -44,12 +44,21 @@ echo "$MXROUTE_LIVE_CHECK confirmed=$MXROUTE_LIVE_CHECK_CONFIRMED tf=${TF_ACC_TE
 [[ $MXROUTE_LIVE_CHECK == spam ]] || exec "$REAL" -test.run '^TestLiveCheckOnFake$'
 echo "leak $MXROUTE_API_KEY $MXROUTE_USERNAME $MXROUTE_SERVER live.example on $MXROUTE_TEST_DOMAIN"
 if [[ -n ${INTERRUPT_SPAM:-} ]]; then
-  trap 'echo "written after the interrupt"; exit 1' INT
-  kill -INT 0
+  mktemp -d "${TMPDIR:-/tmp}/plugin.XXXXXX" > /dev/null
+  mktemp -d "${TF_ACC_TEMP_DIR:-${TMPDIR:-/tmp}}/plugintest.XXXXXX" > /dev/null
+  # Until the filter is up, the signal can end it.
+  until grep -qs leak "$DIR"/tmp/*/spam.log; do sleep 0.01; done
+  trap 'echo "written after the interrupt"; exit 1' "$INTERRUPT_SPAM"
+  kill -s "$INTERRUPT_SPAM" 0
 fi
 printf '%s' "$SPAM_LOG"
 STUB
 chmod +x "$out"
+`
+
+// fakeTerraform prints a version, but fails when it can see a credential.
+const fakeTerraform = `#!/bin/sh
+[ -z "$MXROUTE_SERVER$MXROUTE_USERNAME$MXROUTE_API_KEY" ] && echo '%s'
 `
 
 const spamAllPass = `--- PASS: TestAccSpamSettingsResource (1.00s)
@@ -114,7 +123,7 @@ func openTerminal(t *testing.T) (master, slave *os.File) {
 
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("no pseudo-terminal: %v", err)
 	}
 
 	t.Cleanup(func() { _ = master.Close() })
@@ -145,8 +154,8 @@ func scriptEnv(t *testing.T, tc scriptCase, dir, fakeAPI string) []string {
 
 	for name, content := range map[string]string{
 		"go":        fakeGo,
-		"terraform": "#!/bin/sh\necho 'Terraform v1.14.0'\n",
-		"other":     "#!/bin/sh\necho 'OpenTofu v1.11.0'\n",
+		"terraform": fmt.Sprintf(fakeTerraform, "Terraform v1.14.0"),
+		"other":     fmt.Sprintf(fakeTerraform, "OpenTofu v1.11.0"),
 		"broken":    "#!/bin/sh\nexit 1\n",
 	} {
 		// #nosec G306 -- the script runs these, so they need the exec bit.
@@ -199,6 +208,27 @@ func scriptEnv(t *testing.T, tc scriptCase, dir, fakeAPI string) []string {
 	}
 
 	return list
+}
+
+// runWithDeadline runs cmd, which must have a session of its own, and kills all
+// of that session if it is not done in time.
+func runWithDeadline(cmd *exec.Cmd, limit time.Duration) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	killed := make(chan error, 1)
+
+	// The children share the output, so killing cmd alone would leave Wait
+	// waiting for them.
+	timer := time.AfterFunc(limit, func() { killed <- syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+
+	err := cmd.Wait()
+	if !timer.Stop() {
+		return errors.Join(fmt.Errorf("killed after %s", limit), <-killed)
+	}
+
+	return err
 }
 
 // runLiveScript runs the script and checks what holds for every run: no
@@ -264,14 +294,15 @@ func runLiveScript(t *testing.T, tc scriptCase) scriptRun {
 		_, _ = io.Copy(&terminal, master)
 	}()
 
-	err := cmd.Run()
+	// A run takes a second or two.
+	err := runWithDeadline(cmd, time.Minute)
 	_ = slave.Close()
 
 	<-copied
 
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) {
-		t.Fatal(err)
+		t.Fatalf("%v; output:\n%s", err, output.String())
 	}
 
 	run := scriptRun{output: output.String(), terminal: terminal.String(), code: cmd.ProcessState.ExitCode()}
@@ -355,6 +386,25 @@ func (r scriptRun) call(t *testing.T, mode string) string {
 	return ""
 }
 
+func TestRunWithDeadline(t *testing.T) {
+	var output bytes.Buffer
+
+	cmd := exec.CommandContext(t.Context(), "bash", "-c", "sleep 20 & echo started; sleep 20")
+	cmd.Stdout = &output
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	start := time.Now()
+
+	err := runWithDeadline(cmd, 500*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "killed after") || output.String() != "started\n" {
+		t.Errorf("error = %v, output %q; want it killed, with its output kept", err, output.String())
+	}
+
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %s: a child outlived the deadline", took)
+	}
+}
+
 func TestLiveScript_refuses(t *testing.T) {
 	const yes = fakeLiveDomain + "\n"
 
@@ -373,6 +423,7 @@ func TestLiveScript_refuses(t *testing.T) {
 		"no server":        {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_SERVER": ""}}, "MXROUTE_SERVER is not set", false},
 		"no username":      {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_USERNAME": ""}}, "MXROUTE_USERNAME is not set", false},
 		"no key":           {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_API_KEY": ""}}, "MXROUTE_API_KEY is not set", false},
+		"padded key":       {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_API_KEY": fakeAPIKey + " "}}, "MXROUTE_API_KEY starts or ends with white space", true},
 		"no terraform":     {scriptCase{args: []string{"spam"}, typed: yes, env: map[string]string{"TF_ACC_TERRAFORM_PATH": ""}}, "no Terraform binary at", false},
 		"broken terraform": {scriptCase{args: []string{"spam"}, typed: yes, env: map[string]string{"TF_ACC_TERRAFORM_PATH": "$DIR/broken"}}, "its version command failed", false},
 		"live domain":      {scriptCase{args: []string{"limit"}, typed: "harleydev.com\n", env: map[string]string{"MXROUTE_TEST_DOMAIN": "harleydev.com"}}, "not an e2e-<run>.harleydev.com name", true},
@@ -453,6 +504,20 @@ func TestLiveScript_runsAll(t *testing.T) {
 	}
 }
 
+// TestLiveScript_noTrace covers a shell trace, which would print the
+// credentials as the script tests for them.
+func TestLiveScript_noTrace(t *testing.T) {
+	run := runLiveScript(t, scriptCase{
+		args:    []string{"password"},
+		command: `exec bash -x ../../bin/live-checks "$@"`,
+		typed:   fakeLiveDomain + "\n",
+	})
+
+	if run.code != 0 || !strings.Contains(run.output, "+ set +x") {
+		t.Errorf("exit %d, want 0 and a trace that stops at once; output:\n%s", run.code, run.output)
+	}
+}
+
 // TestLiveScript_providerHost covers the provider host OpenTofu needs. The
 // binary's own version output decides, not its name.
 func TestLiveScript_providerHost(t *testing.T) {
@@ -493,6 +558,7 @@ func TestLiveScript_reportsFailure(t *testing.T) {
 	}{
 		"check fails":         {"password", map[string]string{"FAIL_MODE": "password"}, []string{"guard", "password"}},
 		"check is no test":    {"password", map[string]string{"SILENT_MODE": "password"}, []string{"guard", "password"}},
+		"verdict is masked":   {"password", map[string]string{"MXROUTE_USERNAME": "verdict"}, []string{"guard", "password"}},
 		"absent fails":        {"spam", map[string]string{"FAIL_MODE": "absent"}, []string{"guard", "absent"}},
 		"absent is no test":   {"spam", map[string]string{"SILENT_MODE": "absent"}, []string{"guard", "absent"}},
 		"finish fails":        {"spam", map[string]string{"FAIL_MODE": "spam-finish"}, []string{"guard", "absent", "spam", "spam-finish"}},
@@ -516,54 +582,63 @@ func TestLiveScript_reportsFailure(t *testing.T) {
 	}
 }
 
-// interruptOnPatch returns a fake API that types Ctrl-C at the terminal while
-// the limit check waits for its first PATCH, and the hook that gives it the
-// terminal.
-func interruptOnPatch() (fake *fakeMXroute, started func(*os.File)) {
+// interruptOn returns a fake API that types key at the terminal while a check
+// waits for the answer to its nth request with method, and the hook that gives
+// it the terminal.
+func interruptOn(key, method string, nth int32) (fake *fakeMXroute, started func(*os.File)) {
 	fake = newFakeMXroute()
 
 	terminal := make(chan *os.File, 1)
 
-	var once sync.Once
+	var seen atomic.Int32
 
 	fake.before = func(r *http.Request) {
-		if r.Method != http.MethodPatch {
+		if r.Method != method || strings.HasPrefix(r.URL.Path, "/clock/") || seen.Add(1) != nth {
 			return
 		}
 
-		once.Do(func() {
-			_, _ = (<-terminal).WriteString("\x03")
+		_, _ = (<-terminal).WriteString(key)
 
-			time.Sleep(300 * time.Millisecond) // let the signal arrive
-		})
+		time.Sleep(300 * time.Millisecond) // let the signal arrive
 	}
 
 	return fake, func(f *os.File) { terminal <- f }
 }
 
 func TestLiveScript_interrupt(t *testing.T) {
-	t.Run("limit", func(t *testing.T) {
-		fake, started := interruptOnPatch()
-		run := runLiveScript(t, scriptCase{args: []string{"limit"}, typed: fakeLiveDomain + "\n", fake: fake, started: started})
+	// Ctrl-C and Ctrl-\, with the signals they send.
+	for signal, key := range map[string]string{"INT": "\x03", "QUIT": "\x1c"} {
+		t.Run("limit, "+signal, func(t *testing.T) {
+			fake, started := interruptOn(key, http.MethodPatch, 1)
+			run := runLiveScript(t, scriptCase{args: []string{"limit"}, typed: fakeLiveDomain + "\n", fake: fake, started: started})
 
-		if run.code != 1 || !strings.Contains(run.record, "cleanup: confirmed") {
-			t.Errorf("exit %d, want 1 and a confirmed cleanup; record:\n%s", run.code, run.record)
-		}
-	})
-
-	t.Run("spam", func(t *testing.T) {
-		run := runLiveScript(t, scriptCase{
-			args: []string{"all"}, typed: fakeLiveDomain + "\n", env: map[string]string{"INTERRUPT_SPAM": "1"},
+			if run.code != 1 || !strings.Contains(run.record, "cleanup: confirmed") {
+				t.Errorf("exit %d, want 1 and a confirmed cleanup; record:\n%s", run.code, run.record)
+			}
 		})
 
-		if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
-			t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
-		}
+		// What Terraform leaves in its temporary directory must go too. The key
+		// comes again during the cleanup, whose listing is the second one.
+		t.Run("spam, "+signal, func(t *testing.T) {
+			fake, started := interruptOn(key, http.MethodGet, 2)
+			run := runLiveScript(t, scriptCase{
+				args: []string{"all"}, typed: fakeLiveDomain + "\n", fake: fake, started: started,
+				env: map[string]string{"INTERRUPT_SPAM": signal, "TF_ACC_TEMP_DIR": "$DIR/tmp"},
+			})
 
-		if !strings.Contains(run.output, "written after the interrupt") {
-			t.Errorf("output written after the interrupt was lost:\n%s", run.output)
-		}
-	})
+			if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+				t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
+			}
+
+			if !strings.Contains(run.output, "written after the interrupt") {
+				t.Errorf("output written after the interrupt was lost:\n%s", run.output)
+			}
+
+			if _, end, _ := strings.Cut(run.output, "cleanup: confirmed"); !strings.Contains(end, "The record is in") {
+				t.Errorf("the script did not wait for the cleanup:\n%s", run.output)
+			}
+		})
+	}
 }
 
 // TestLiveScript_outputReaderGone covers piped output whose reader goes away.
@@ -589,11 +664,17 @@ func TestLiveScript_outputReaderGone(t *testing.T) {
 		t.Run("head, "+check, func(t *testing.T) {
 			run := runLiveScript(t, scriptCase{
 				args:    []string{check},
-				command: `../../bin/live-checks "$@" 2>&1 | head -n 4; exit "${PIPESTATUS[0]}"`,
+				command: `../../bin/live-checks "$@" 2> "$DIR/stderr" | head -n 4; code=${PIPESTATUS[0]}; cat "$DIR/stderr"; exit "$code"`,
 				typed:   fakeLiveDomain + "\n",
 			})
 
 			assertCleaned(t, run)
+
+			for _, want := range []string{"part of the output was lost", "The record is in "} {
+				if !strings.Contains(run.output, want) {
+					t.Errorf("stderr lacks %q:\n%s", want, run.output)
+				}
+			}
 
 			if got := strings.Count(run.record, "\nVERDICT: "); got != verdicts {
 				t.Errorf("the record holds %d verdicts, want %d:\n%s", got, verdicts, run.record)
@@ -602,7 +683,7 @@ func TestLiveScript_outputReaderGone(t *testing.T) {
 	}
 
 	t.Run("tee and Ctrl-C", func(t *testing.T) {
-		fake, started := interruptOnPatch()
+		fake, started := interruptOn("\x03", http.MethodPatch, 1)
 
 		assertCleaned(t, runLiveScript(t, scriptCase{
 			args:    []string{"limit"},

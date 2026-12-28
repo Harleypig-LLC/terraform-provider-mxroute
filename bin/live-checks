@@ -20,7 +20,8 @@ prints a plain-text record ending in a VERDICT line.
 The record is also saved to a file, named at the start and the end of the run,
 so there is no need to pipe the output. Credentials and the account's other
 domains are masked in it. Read it through before pasting it into an issue all
-the same.
+the same: IP addresses are not masked, and a username that is the start of a
+public name is masked inside that name too, which shows its outline.
 
 Checks:
   spam      run the three spam-write acceptance tests with their
@@ -90,7 +91,7 @@ say() {
 # Copy stdin to stdout, to the record and to the log file $1, with everything
 # secret masked. The masking is in Go, shared with the checks.
 filter() {
-  trap '' INT TERM HUP PIPE
+  trap '' INT QUIT TERM HUP PIPE
 
   MXROUTE_LIVE_CHECK=filter MXROUTE_LIVE_CHECK_DIR=$work \
     MXROUTE_LIVE_CHECK_LOG=$1 MXROUTE_LIVE_CHECK_RECORD=$record \
@@ -145,7 +146,10 @@ run_spam_tests() {
 
   local -a codes
 
+  # An interrupted Terraform leaves its temporary files, so they go where the
+  # script removes everything at its end.
   TF_ACC=1 TF_ACC_TERRAFORM_PATH=$terraform \
+    TMPDIR=$work TF_ACC_TEMP_DIR=$work \
     MXROUTE_LIVE_CHECK=spam MXROUTE_LIVE_CHECK_CONFIRMED=$confirmed \
     "$work/live.test" -test.v -test.run "$pattern" 2>&1 \
     | filter "$work/spam.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
@@ -172,7 +176,7 @@ run_check() {
   # Terraform normally destroys what the tests add; this covers a failed
   # destroy and an interrupted run, so a second Ctrl-C must not stop it.
   (
-    trap '' INT TERM HUP
+    trap '' INT QUIT TERM HUP
     live_mode spam-finish 'VERDICT: ' && ((! output_lost))
   )
 }
@@ -216,7 +220,11 @@ if [[ ${checks[0]} == spam ]]; then
   # The tests run it from directories of their own.
   [[ $terraform == /* ]] || terraform=$PWD/$terraform
 
-  terraform_version=$("$terraform" version 2> /dev/null) \
+  # Nothing is confirmed yet, so it gets no credentials.
+  terraform_version=$(
+    env -u MXROUTE_SERVER -u MXROUTE_USERNAME -u MXROUTE_API_KEY \
+      "$terraform" version 2> /dev/null
+  ) \
     || die "$terraform does not run: its version command failed"
 fi
 
@@ -264,7 +272,7 @@ printf 'Saving the record to %s\n' "$record" > /dev/tty || :
 
 # From here Ctrl-C is only noted, so that the cleanup after it still runs. A
 # trapped signal keeps its default action in the checks themselves.
-trap 'interrupted=1' INT TERM HUP
+trap 'interrupted=1' INT QUIT TERM HUP
 
 exit_status=0
 
@@ -279,9 +287,9 @@ done
 
 if ((output_lost)); then
   exit_status=1
-  printf 'live-checks: part of the output was lost\n' 2> /dev/null >&2 || :
+  printf 'live-checks: part of the output was lost\n' >&2 2> /dev/null || :
 fi
 
-printf '\nThe record is in %s\n' "$record" 2> /dev/null >&2 || :
+printf '\nThe record is in %s\n' "$record" >&2 2> /dev/null || :
 
 exit "$exit_status"
