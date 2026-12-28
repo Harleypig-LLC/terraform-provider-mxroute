@@ -19,6 +19,12 @@ repos:
       - id: golangci-lint-fmt      # `golangci-lint fmt` — gofumpt + goimports
       - id: golangci-lint-full     # `golangci-lint run --fix` — autofixable lint
 
+  - repo: https://github.com/scop/pre-commit-shfmt
+    rev: v3.15.0-1
+    hooks:
+      - id: shfmt-docker
+        args: [--write, -i, "2", -ci, -bn, -sr]
+
   - repo: https://github.com/igorshubovych/markdownlint-cli
     rev: v0.48.0
     hooks:
