@@ -30,11 +30,13 @@ An MIT-licensed Terraform provider for MXroute email hosting, built on
 
 **Known limitation — no SSL/certificate management.** The API exposes no
 operation to request or issue a TLS certificate; `ssl_enabled` is a
-response-only boolean on the domain (verified against `api/openapi.yaml` — no
+response-only field on the domain (verified against `api/openapi.yaml` — no
 POST/PATCH or AutoSSL trigger). Certificates are provisioned out-of-band (the
 MXroute/DirectAdmin panel), so `mxroute_domain.ssl_enabled` is read-only
 status the provider can only report — don't re-attempt building SSL management
-against this API.
+against this API. The spec also lets the field be null, and the provider
+reports a null as `false`; see *Response fields that may be null* in
+[`api/EXCLUSIONS.md`](../api/EXCLUSIONS.md).
 
 **Known limitation — `email_account.limit` is read-only.** Confirmed live: the
 API does **not** reliably honor a user-set `limit`. It **ignores** the value
@@ -149,9 +151,12 @@ the fix is usually a patch bump here.
 ## QA
 
 - **Format + lint:** golangci-lint v2 — `golangci-lint fmt` (gofumpt/goimports)
-  and `golangci-lint run`, config in `.golangci.yml`; pre-commit gates it
-  (`.pre-commit-config.yaml` + `.pre-commit-config-fix.yaml`), and CI is the
-  authoritative lint gate.
+  and `golangci-lint run`, config in `.golangci.yml`. CI's `Build` job is the
+  authoritative lint gate. Locally, only the fix config runs either command:
+  `pre-commit run --all-files --config .pre-commit-config-fix.yaml`, which
+  also applies the fixes it can. The default `.pre-commit-config.yaml` only
+  checks that `.golangci.yml` is valid, so a clean `pre-commit run` says
+  nothing about Go lint.
 - **Code smell / complexity:** `staticcheck` + `gocyclo` (min-complexity 20)
   run inside golangci-lint.
 - **Security:** `gosec` (SAST) inside golangci-lint; `govulncheck` (SCA / stdlib
@@ -160,11 +165,44 @@ the fix is usually a patch bump here.
 - **Tests:** `go test -cover` (unit) + `terraform-plugin-testing` acceptance —
   see [TESTS.md](TESTS.md).
 - **Docs:** `tfplugindocs` via `go generate`, kept current. `make generate`
-  needs a **real** terraform on `PATH` — the docker-wrapped `terraform` fails
-  its `terraform fmt -recursive ../examples/` step with `No file or directory
-  at ../examples` (the wrapper only mounts the tool's cwd). Run it with the
-  cached binary, e.g. `PATH="$HOME/.cache/tf-acc:$PATH" make generate`. (Same
-  wrapper caveat as `make testacc`; see [TESTS.md](TESTS.md).)
+  needs a **real** terraform on `PATH`. On the maintainer's machine, the
+  `terraform` on `PATH` is a docker wrapper, and it fails the
+  `terraform fmt -recursive ../examples/` step with `No file or directory at
+  ../examples` (the wrapper only mounts the tool's cwd). *A real Terraform
+  binary*, below, has the setup and the command. `make testacc` needs a real
+  binary too; see [TESTS.md](TESTS.md).
+
+### A real Terraform binary
+
+`make generate` and the acceptance tests need the real Terraform program, 1.11
+or newer, and not a docker wrapper. It is kept in
+`${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc`. **Nothing creates or refills that
+folder**: fill it by hand on a new machine, and again after the cache is
+cleared. Download the official release zip for the platform, check it against
+the release's `SHA256SUMS`, and unzip it into the folder:
+
+```sh
+version=1.14.9
+platform=linux_amd64
+release="https://releases.hashicorp.com/terraform/$version"
+dest="${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc"
+
+cd "$(mktemp -d)" &&
+  curl -fsSLO "$release/terraform_${version}_$platform.zip" &&
+  curl -fsSLO "$release/terraform_${version}_SHA256SUMS" &&
+  sha256sum --ignore-missing -c "terraform_${version}_SHA256SUMS" &&
+  mkdir -p "$dest" &&
+  unzip -o "terraform_${version}_$platform.zip" terraform -d "$dest"
+```
+
+Then, from the repository root:
+
+```sh
+PATH="${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc:$PATH" make generate
+```
+
+If the folder is empty or missing, `make generate` gives no warning: it uses
+whatever `terraform` comes next on `PATH`.
 
 ## Merge policy & versioning
 
