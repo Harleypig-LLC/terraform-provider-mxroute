@@ -364,6 +364,52 @@ func TestDoRetriesRateLimitWithoutErrorCode(t *testing.T) {
 	}
 }
 
+// A 429 that names another error is that error, not a rate limit.
+func TestDoOtherErrorCodeOn429NotRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+
+		client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"success":false,"error":{"code":"BUSINESS_ERROR","message":"m"}}`))
+		})
+
+		start := time.Now()
+
+		err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+		if !apiErrorHasCode(err, "BUSINESS_ERROR") {
+			t.Errorf("error = %v, want BUSINESS_ERROR", err)
+		}
+
+		if calls != 1 {
+			t.Errorf("calls = %d, want 1", calls)
+		}
+
+		if got := time.Since(start); got != 0 {
+			t.Errorf("waited %v, want 0s", got)
+		}
+	})
+}
+
+func TestDoErrorWithoutMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"success":false,"error":{}}`))
+		})
+
+		err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+
+		const want = "mxroute API RATE_LIMITED (HTTP 429): Too Many Requests"
+		if err == nil || err.Error() != want {
+			t.Errorf("error = %v, want %q", err, want)
+		}
+	})
+}
+
 func TestErrorHelpers(t *testing.T) {
 	if !IsConflict(&APIError{Code: "CONFLICT"}) {
 		t.Error("IsConflict(CONFLICT) = false")

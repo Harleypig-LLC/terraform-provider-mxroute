@@ -376,11 +376,14 @@ func newAPIError(resp *http.Response, domainChange bool, envErr *envelopeError) 
 	}
 
 	if envErr != nil {
-		apiErr.Message = envErr.Message
 		apiErr.Field = envErr.Field
 
 		if envErr.Code != "" {
 			apiErr.Code = envErr.Code
+		}
+
+		if envErr.Message != "" {
+			apiErr.Message = envErr.Message
 		}
 	}
 
