@@ -1,13 +1,19 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -285,6 +291,10 @@ func TestDoRateLimitExhausted(t *testing.T) {
 	if calls != maxRateLimitRetries+1 {
 		t.Errorf("calls = %d, want %d (initial + retries)", calls, maxRateLimitRetries+1)
 	}
+
+	if strings.Contains(err.Error(), "domain add or remove") {
+		t.Errorf("error %q names the domain limit on another endpoint", err)
+	}
 }
 
 func TestErrorHelpers(t *testing.T) {
@@ -327,6 +337,309 @@ func TestRateLimitWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+// handlerTransport serves requests from an in-process handler. A loopback
+// socket would stop synctest's fake clock from advancing, so the tests that
+// measure waits use this in place of an httptest server.
+type handlerTransport struct {
+	handler http.Handler
+}
+
+func (h handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+
+	return rec.Result(), nil
+}
+
+// newFakeClockClient returns a Client served by handler, for use inside a
+// synctest bubble.
+func newFakeClockClient(handler http.HandlerFunc) *Client {
+	return NewClient(ClientConfig{
+		BaseURL:    "https://mxroute.test",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler}},
+	})
+}
+
+// writeRateLimited writes a 429 RATE_LIMITED envelope.
+func writeRateLimited(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write([]byte(`{"success":false,"error":{"code":"RATE_LIMITED","message":"slow down"}}`))
+}
+
+func TestDoRateLimitRetryWait(t *testing.T) {
+	const (
+		domains  = "/domains"
+		domain   = "/domains/example.com"
+		pointers = "/domains/example.com/pointers"
+		pointer  = "/domains/example.com/pointers/example.net"
+	)
+
+	// resetIn is the X-RateLimit-Reset offset from now; zero omits the header.
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		retryAfter string
+		resetIn    time.Duration
+		want       time.Duration
+	}{
+		{"domain add honors Retry-After", http.MethodPost, domains, "7", 0, 7 * time.Second},
+		{"domain remove honors Retry-After", http.MethodDelete, domain, "7", 0, 7 * time.Second},
+		{"Retry-After beats the general allowance reset", http.MethodPost, domains, "7", 45 * time.Second, 7 * time.Second},
+		{"domain add without a hint waits out the cooldown", http.MethodPost, domains, "", 0, domainChangeCooldown},
+		{"domain remove without a hint waits out the cooldown", http.MethodDelete, domain, "", 0, domainChangeCooldown},
+		{"a reset sooner than the cooldown is not trusted", http.MethodPost, domains, "", 2 * time.Second, domainChangeCooldown},
+		{"a reset already past is not trusted", http.MethodDelete, domain, "", -5 * time.Second, domainChangeCooldown},
+		{"a reset later than the cooldown is honored", http.MethodPost, domains, "", 45 * time.Second, 45 * time.Second},
+		{"pointer add keeps the default backoff", http.MethodPost, pointers, "", 0, defaultRetryDelay},
+		{"pointer remove keeps the default backoff", http.MethodDelete, pointer, "", 0, defaultRetryDelay},
+		{"domain read keeps the default backoff", http.MethodGet, domain, "", 0, defaultRetryDelay},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+
+				client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+					calls++
+
+					if calls > 1 {
+						w.WriteHeader(http.StatusNoContent)
+
+						return
+					}
+
+					if tt.retryAfter != "" {
+						w.Header().Set("Retry-After", tt.retryAfter)
+					}
+
+					if tt.resetIn != 0 {
+						w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(tt.resetIn).Unix(), 10))
+					}
+
+					writeRateLimited(w)
+				})
+
+				start := time.Now()
+
+				if err := client.Do(t.Context(), tt.method, tt.path, nil, nil); err != nil {
+					t.Fatalf("Do returned error after a retryable 429: %v", err)
+				}
+
+				if calls != 2 {
+					t.Errorf("calls = %d, want 2 (one 429 then one success)", calls)
+				}
+
+				if got := time.Since(start); got != tt.want {
+					t.Errorf("waited %v, want %v", got, tt.want)
+				}
+			})
+		})
+	}
+}
+
+// Terraform runs up to 10 operations at once by default, more than one
+// request's retries could outlast if every change raced for the same slot.
+func TestDoParallelDomainChanges(t *testing.T) {
+	const changes = 10
+
+	for _, sendRetryAfter := range []bool{true, false} {
+		t.Run(fmt.Sprintf("Retry-After sent %t", sendRetryAfter), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					mu       sync.Mutex
+					nextSlot time.Time
+				)
+
+				client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+
+					if wait := time.Until(nextSlot); wait > 0 {
+						if sendRetryAfter {
+							w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)))
+						}
+
+						writeRateLimited(w)
+
+						return
+					}
+
+					nextSlot = time.Now().Add(domainChangeCooldown)
+
+					w.WriteHeader(http.StatusNoContent)
+				})
+
+				start := time.Now()
+
+				var wg sync.WaitGroup
+
+				for i := range changes {
+					wg.Go(func() {
+						method, path := http.MethodPost, "/domains"
+						if i%2 == 1 {
+							method, path = http.MethodDelete, fmt.Sprintf("/domains/d%d.example.com", i)
+						}
+
+						if err := client.Do(t.Context(), method, path, nil, nil); err != nil {
+							t.Errorf("change %d (%s): %v", i, method, err)
+						}
+					})
+				}
+
+				wg.Wait()
+
+				if got, want := time.Since(start), (changes-1)*domainChangeCooldown; got != want {
+					t.Errorf("%d changes took %v, want %v", changes, got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestDoDomainChangeRateLimitExhausted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+
+		client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+
+			w.Header().Set("Retry-After", "10")
+			writeRateLimited(w)
+		})
+
+		err := client.Do(t.Context(), http.MethodPost, "/domains", nil, nil)
+		if !IsRateLimited(err) {
+			t.Fatalf("want RATE_LIMITED after exhausting retries, got %v", err)
+		}
+
+		if calls != maxRateLimitRetries+1 {
+			t.Errorf("calls = %d, want %d (initial + retries)", calls, maxRateLimitRetries+1)
+		}
+
+		for _, want := range []string{"slow down", "one domain add or remove every 10s per account on each server", "Wait for those to finish, then run Terraform again"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not mention %q", err, want)
+			}
+		}
+	})
+}
+
+func TestDoQueuedDomainChangeCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+
+		client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+
+			w.Header().Set("Retry-After", "10")
+			writeRateLimited(w)
+		})
+
+		var wg sync.WaitGroup
+		defer wg.Wait()
+
+		wg.Go(func() { _ = client.Do(t.Context(), http.MethodPost, "/domains", nil, nil) })
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		start := time.Now()
+
+		err := client.Do(ctx, http.MethodDelete, "/domains/example.com", nil, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error = %v, want context.DeadlineExceeded", err)
+		}
+
+		if got := time.Since(start); got != time.Second {
+			t.Errorf("returned after %v, want 1s", got)
+		}
+
+		if got := calls.Load(); got != 1 {
+			t.Errorf("calls = %d, want 1 (the queued change must not be sent)", got)
+		}
+	})
+}
+
+func TestDoCanceledRetryWaitFreesQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+
+		client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+
+			if calls == 1 {
+				w.Header().Set("Retry-After", "10")
+				writeRateLimited(w)
+
+				return
+			}
+
+			w.WriteHeader(http.StatusNoContent)
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		start := time.Now()
+
+		err := client.Do(ctx, http.MethodPost, "/domains", nil, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error = %v, want context.DeadlineExceeded", err)
+		}
+
+		if got := time.Since(start); got != time.Second {
+			t.Errorf("returned after %v, want 1s", got)
+		}
+
+		// The deadline turns a queue that was never freed into a failure
+		// here rather than a deadlock.
+		next, cancelNext := context.WithTimeout(t.Context(), time.Minute)
+		defer cancelNext()
+
+		if err := client.Do(next, http.MethodDelete, "/domains/example.com", nil, nil); err != nil {
+			t.Errorf("next domain change: %v", err)
+		}
+	})
+}
+
+func TestDoOtherRequestsSkipDomainQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newFakeClockClient(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/domains" {
+				w.Header().Set("Retry-After", "10")
+				writeRateLimited(w)
+
+				return
+			}
+
+			w.WriteHeader(http.StatusNoContent)
+		})
+
+		var wg sync.WaitGroup
+		defer wg.Wait()
+
+		wg.Go(func() { _ = client.Do(t.Context(), http.MethodPost, "/domains", nil, nil) })
+		synctest.Wait()
+
+		start := time.Now()
+
+		if err := client.Do(t.Context(), http.MethodGet, "/domains/example.com", nil, nil); err != nil {
+			t.Errorf("domain read: %v", err)
+		}
+
+		if err := client.Do(t.Context(), http.MethodPost, "/domains/example.com/pointers", nil, nil); err != nil {
+			t.Errorf("pointer add: %v", err)
+		}
+
+		if got := time.Since(start); got != 0 {
+			t.Errorf("waited %v behind a domain change, want 0s", got)
+		}
+	})
 }
 
 func TestPathSeg(t *testing.T) {

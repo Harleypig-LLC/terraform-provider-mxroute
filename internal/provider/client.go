@@ -42,6 +42,10 @@ const (
 
 	// maxRetryWait caps how long a single retry will wait.
 	maxRetryWait = 60 * time.Second
+
+	// domainChangeCooldown is MXroute's minimum interval between domain adds
+	// and removes, shared by both operations per account on each server.
+	domainChangeCooldown = 10 * time.Second
 )
 
 // Client is a thin REST client for the MXroute API. It sets the three
@@ -55,6 +59,11 @@ type Client struct {
 	username   string
 	apiKey     string
 	httpClient *http.Client
+
+	// domainChangeSlot is held for the whole of a domain add or remove,
+	// retries included. Changes that waited out the cooldown side by side
+	// would wake together, and all but one would spend a retry.
+	domainChangeSlot chan struct{}
 }
 
 // ClientConfig holds the values needed to reach and authenticate with the
@@ -91,6 +100,8 @@ func NewClient(cfg ClientConfig) *Client {
 		username:   cfg.Username,
 		apiKey:     cfg.APIKey,
 		httpClient: httpClient,
+
+		domainChangeSlot: make(chan struct{}, 1),
 	}
 }
 
@@ -108,7 +119,8 @@ type APIError struct {
 	// RetryAfter is the delay before retrying a RATE_LIMITED request, taken
 	// from the Retry-After / X-RateLimit-Reset headers, or negative when the
 	// response gives no usable hint (rateLimitWait then backs off
-	// exponentially). Zero for non-rate-limit errors.
+	// exponentially); a domain change without a Retry-After gets at least
+	// domainChangeCooldown. Zero for non-rate-limit errors.
 	RetryAfter time.Duration
 }
 
@@ -189,6 +201,9 @@ func pathSeg(s string) string {
 // waiting the interval the response advertises (Retry-After /
 // X-RateLimit-Reset) before each retry. A 429 rejects the request before it
 // takes effect, so retrying is safe for every method.
+//
+// Domain adds and removes run one at a time per Client, because MXroute
+// accepts only one every domainChangeCooldown.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
 	var bodyBytes []byte
 
@@ -201,11 +216,34 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 		bodyBytes = encoded
 	}
 
+	domainChange := isDomainChange(method, path)
+
+	if domainChange {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case c.domainChangeSlot <- struct{}{}:
+			defer func() { <-c.domainChangeSlot }()
+		}
+	}
+
 	for attempt := 0; ; attempt++ {
 		err := c.doOnce(ctx, method, path, bodyBytes, out)
 
 		var apiErr *APIError
-		if !errors.As(err, &apiErr) || apiErr.Code != errCodeRateLimited || attempt >= maxRateLimitRetries {
+		if !errors.As(err, &apiErr) || apiErr.Code != errCodeRateLimited {
+			return err
+		}
+
+		if attempt >= maxRateLimitRetries {
+			if domainChange {
+				return fmt.Errorf("%w (gave up after %d retries). MXroute allows one domain add or remove every %s per account on each server, "+
+					"and changes made in the panel or by another Terraform run count too. "+
+					"Wait for those to finish, then run Terraform again",
+					err, maxRateLimitRetries, domainChangeCooldown)
+			}
+
 			return err
 		}
 
@@ -215,6 +253,24 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 
 		case <-time.After(rateLimitWait(attempt, apiErr.RetryAfter)):
 		}
+	}
+}
+
+// isDomainChange reports whether a request adds or removes a domain, the two
+// operations that share MXroute's domain-change cooldown. Requests below a
+// domain, such as its pointers, are not subject to it.
+func isDomainChange(method, path string) bool {
+	switch method {
+	case http.MethodPost:
+		return path == "/domains"
+
+	case http.MethodDelete:
+		domain, ok := strings.CutPrefix(path, "/domains/")
+
+		return ok && !strings.Contains(domain, "/")
+
+	default:
+		return false
 	}
 }
 
@@ -304,7 +360,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 		}
 
 		if apiErr.Code == errCodeRateLimited {
-			apiErr.RetryAfter = retryAfterFromHeaders(resp.Header)
+			apiErr.RetryAfter = retryAfterFromHeaders(resp.Header, isDomainChange(method, path))
 		}
 
 		return apiErr
@@ -324,22 +380,28 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 // X-RateLimit-Reset (a Unix timestamp). It returns a negative duration when
 // the response carries no usable hint, signaling the caller (rateLimitWait) to
 // apply its own exponential backoff.
-func retryAfterFromHeaders(h http.Header) time.Duration {
+//
+// X-RateLimit-Reset describes the general API allowance, not the domain-change
+// cooldown, so without a Retry-After a domain change waits at least
+// domainChangeCooldown.
+func retryAfterFromHeaders(h http.Header, domainChange bool) time.Duration {
 	if ra := h.Get("Retry-After"); ra != "" {
 		if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
 			return time.Duration(secs) * time.Second
 		}
 	}
 
+	wait := time.Duration(-1)
+
 	if reset := h.Get("X-RateLimit-Reset"); reset != "" {
 		if ts, err := strconv.ParseInt(reset, 10, 64); err == nil {
-			if d := time.Until(time.Unix(ts, 0)); d > 0 {
-				return d
-			}
-
-			return 0
+			wait = max(time.Until(time.Unix(ts, 0)), 0)
 		}
 	}
 
-	return -1
+	if domainChange {
+		wait = max(wait, domainChangeCooldown)
+	}
+
+	return wait
 }

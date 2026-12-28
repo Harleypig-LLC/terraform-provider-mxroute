@@ -73,8 +73,9 @@ changed API spec).
 The official OpenAPI 3 document is served (unauthenticated) at
 `https://api.mxroute.com/openapi.yaml` — the same doc `…/docs` renders; there
 is **no** `openapi.json` (it 404s). A committed snapshot lives at
-[`api/openapi.yaml`](../api/openapi.yaml), the source of truth `API-MAPPING.md`
-and the provider schemas are built against.
+[`api/openapi.yaml`](../api/openapi.yaml): the last document reviewed.
+`API-MAPPING.md` and the provider schemas are built against it, less the
+changes listed in [`api/EXCLUSIONS.md`](../api/EXCLUSIONS.md).
 
 **Check the snapshot against the official spec** at the start of API-facing
 work (auditing schemas, adding/refining a resource, an `info.version` bump
@@ -90,11 +91,24 @@ bin/check-api-spec
 ```
 
 Exit `0` → in sync. Exit `2` → the check could not run, which says nothing
-about the API. Exit `1` → the API changed: update the affected
-resources/schemas and `API-MAPPING.md`, then replace `api/openapi.yaml` with
-the fetched copy (`bin/check-api-spec -o FILE` keeps one) and commit it **in
-the same change** as the code it drives. See
-[`api/README.md`](../api/README.md).
+about the API. Exit `1` → the document changed, which does not by itself mean
+the live API did: the document also carries staging and unreleased material.
+
+**The changelog decides what is merged.** Check each change in the diff,
+rewording aside, against the
+[MXroute changelog](https://docs.mxroute.com/docs/changelog/) and the release
+pages its sidebar lists. If those cannot be read, decide nothing yet.
+Otherwise:
+
+- **A release entry shows it as live** → update the affected
+  resources/schemas and `API-MAPPING.md`.
+- **No release entry does** → leave it out of the provider and record it in
+  `api/EXCLUSIONS.md`, with the reason. Once an excluded change is in the
+  code, **remove** its entry; never mark it as moved.
+
+Either way, replace `api/openapi.yaml` with the whole fetched copy
+(`bin/check-api-spec -o FILE` keeps one) **in the same change** as the code
+and exclusions it drives. See [`api/README.md`](../api/README.md).
 
 **Every repo status report runs this check.** It is the integrity guard this
 repo adds to the `repo-status` skill: whenever a status of this repo is
