@@ -1,18 +1,24 @@
 package provider
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,13 +46,22 @@ const (
 	// maintainer has typed the name, so liveCheckEnv alone reaches nothing.
 	liveConfirmEnv = "MXROUTE_LIVE_CHECK_CONFIRMED"
 
+	// liveDirEnv names the script's work directory, through which its separate
+	// runs of this binary share the log of a run and the names to mask.
+	liveDirEnv = "MXROUTE_LIVE_CHECK_DIR"
+
+	// liveLogEnv and liveRecordEnv name the files the filter writes beside its
+	// output: the log of one run, and the record of them all.
+	liveLogEnv    = "MXROUTE_LIVE_CHECK_LOG"
+	liveRecordEnv = "MXROUTE_LIVE_CHECK_RECORD"
+
 	// liveCheckSpam lifts the skip on the spam-write acceptance tests instead
 	// of selecting a check in this file.
 	liveCheckSpam = "spam"
 )
 
 // liveConfig is the environment a live check runs with. The three credentials
-// must never reach any output; see liveProbe.redact.
+// must never reach any output; see masker.
 type liveConfig struct {
 	domain, server, username, apiKey string
 }
@@ -120,16 +135,32 @@ func TestLiveCheck(t *testing.T) {
 		t.Skipf("%s selects no check here; run bin/live-checks", liveCheckEnv)
 	}
 
+	if mode == "filter" {
+		// Descriptor 3 is the script's output; the test framework's own lines
+		// go to descriptor 1.
+		if err := runLiveFilter(os.Getenv, os.Stdin, os.NewFile(3, "output")); err != nil {
+			t.Fatal(err)
+		}
+
+		return
+	}
+
 	if err := runLiveCheck(mode, os.Getenv, os.Stdout, defaultBaseURL); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// runLiveCheck runs one mode. "guard" is offline; "absent" and "sweep"
-// bracket the spam check, whose resources Terraform creates.
+// runLiveCheck runs one mode. "guard" is offline; "absent" and "spam-finish"
+// bracket the spam check, whose resources Terraform creates. Each mode ends a
+// successful run with a line the script waits for, because a test binary that
+// runs no test succeeds too.
 func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseURL string) error {
 	if mode == "guard" {
-		_, err := liveCheckOffline(getenv)
+		if _, err := liveCheckOffline(getenv); err != nil {
+			return err
+		}
+
+		_, err := io.WriteString(out, "guard: passed\n")
 
 		return err
 	}
@@ -139,16 +170,23 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	// SIGPIPE is here because Go otherwise dies on a write to a closed
+	// output, before any cleanup.
+	ctx, stop := signal.NotifyContext(context.Background(),
+		syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 	defer stop()
 
 	p := newLiveProbe(cfg, baseURL, out)
+	p.dir = getenv(liveDirEnv)
 
 	switch mode {
 	case "absent":
 		err = p.requireAbsent(ctx)
-	case "sweep":
-		err = p.sweep()
+		if err == nil {
+			p.printf("absent: confirmed, nothing exists under %s", cfg.domain)
+		}
+	case "spam-finish":
+		err = p.finishSpam()
 	case "limit":
 		err = p.run(ctx, p.checkLimit)
 	case "password":
@@ -160,10 +198,208 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 	}
 
 	if err != nil {
-		return errors.New(p.redact(err.Error()))
+		return errors.New(p.mask.apply(err.Error()))
 	}
 
 	return nil
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Masking
+
+const (
+	maskSecret = "[redacted]"
+	maskDomain = "[other domain]"
+
+	// testDomainMark stands in for the test domain while text is masked. A
+	// username that is part of the domain would otherwise be masked there,
+	// which garbles the record and gives the username away.
+	testDomainMark = "\x01"
+)
+
+// masker hides credentials and live domain names in output.
+type masker struct {
+	testDomain *regexp.Regexp
+	domain     string
+	entries    []maskEntry
+}
+
+type maskEntry struct {
+	value, label string
+	re           *regexp.Regexp
+}
+
+func newMasker(cfg liveConfig) *masker {
+	m := &masker{domain: cfg.domain, testDomain: regexp.MustCompile("(?i)" + regexp.QuoteMeta(cfg.domain))}
+
+	m.addSecret(cfg.server)
+	m.addSecret(cfg.username)
+	m.addSecret(cfg.apiKey)
+
+	return m
+}
+
+// markTestDomain puts testDomainMark in place of the test domain.
+func (m *masker) markTestDomain(text string) string {
+	if m.domain == "" {
+		return text
+	}
+
+	return m.testDomain.ReplaceAllLiteralString(text, testDomainMark)
+}
+
+// add masks value in any letter case. Entries stay longest first, so that one
+// value inside another cannot leave the rest of it readable.
+func (m *masker) add(value, label string) {
+	value = m.markTestDomain(value)
+
+	if value == "" || value == testDomainMark ||
+		slices.ContainsFunc(m.entries, func(e maskEntry) bool { return e.value == value }) {
+		return
+	}
+
+	m.entries = append(m.entries, maskEntry{value, label, regexp.MustCompile("(?i)" + regexp.QuoteMeta(value))})
+	slices.SortStableFunc(m.entries, func(a, b maskEntry) int { return cmp.Compare(len(b.value), len(a.value)) })
+}
+
+// addSecret masks a secret as it is and in the encodings a server may echo it
+// in: URL, HTML and base64, and each of those inside a JSON string.
+func (m *masker) addSecret(secret string) {
+	if secret == "" {
+		return
+	}
+
+	forms := []string{
+		secret,
+		url.PathEscape(secret),
+		url.QueryEscape(secret),
+		html.EscapeString(secret),
+		strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#039;").Replace(secret),
+	}
+
+	forms = append(forms, base64Forms(secret)...)
+
+	for _, form := range forms {
+		m.add(form, maskSecret)
+
+		for _, escapeHTML := range []bool{true, false} {
+			var b bytes.Buffer
+
+			enc := json.NewEncoder(&b)
+			enc.SetEscapeHTML(escapeHTML)
+
+			// Encoding a string cannot fail.
+			_ = enc.Encode(form)
+
+			quoted := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(b.String()), `"`), `"`)
+			m.add(quoted, maskSecret)
+			m.add(strings.ReplaceAll(quoted, "/", `\/`), maskSecret)
+		}
+	}
+}
+
+// base64Forms returns the part of secret's base64 encoding that does not
+// depend on what surrounds it, for each of the three positions it can take in
+// a longer encoded text such as "user:key".
+func base64Forms(secret string) []string {
+	// Shorter than this it would match ordinary words.
+	const shortest = 8
+
+	var forms []string
+
+	for offset, skip := range []int{0, 2, 3} {
+		padded := append(make([]byte, offset), secret...)
+		end := len(padded) * 8 / 6
+
+		if end-skip < shortest {
+			continue
+		}
+
+		for _, encoding := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+			forms = append(forms, encoding.EncodeToString(padded)[skip:end])
+		}
+	}
+
+	return forms
+}
+
+func (m *masker) apply(text string) string {
+	text = m.markTestDomain(text)
+
+	for _, entry := range m.entries {
+		text = entry.re.ReplaceAllLiteralString(text, entry.label)
+	}
+
+	return strings.ReplaceAll(text, testDomainMark, m.domain)
+}
+
+// liveNamesFile lists the account's other domains, one per line. A check that
+// lists the account writes it, for the filter to mask in a later run.
+const liveNamesFile = "names"
+
+// runLiveFilter copies in to out line by line with everything secret masked,
+// and to the log and the record. Every run of the script goes through it.
+//
+// It outlives Ctrl-C and a closed output, since the check that feeds it must
+// still be able to write while it cleans up. A lost output or file is an
+// error, but only once in is exhausted.
+func runLiveFilter(getenv func(string) string, in io.Reader, out io.Writer) error {
+	signal.Ignore(syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+
+	m := newMasker(liveConfig{
+		domain:   getenv("MXROUTE_TEST_DOMAIN"),
+		server:   getenv("MXROUTE_SERVER"),
+		username: getenv("MXROUTE_USERNAME"),
+		apiKey:   getenv("MXROUTE_API_KEY"),
+	})
+
+	// The file is missing until a check has listed the account.
+	names, err := os.ReadFile(filepath.Join(getenv(liveDirEnv), liveNamesFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	for name := range strings.Lines(string(names)) {
+		m.add(strings.TrimSuffix(name, "\n"), maskDomain)
+	}
+
+	outputs := []io.Writer{out}
+
+	var failures error
+
+	for _, key := range []string{liveLogEnv, liveRecordEnv} {
+		file, err := os.OpenFile(getenv(key), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			failures = errors.Join(failures, err)
+
+			continue
+		}
+
+		defer func() { _ = file.Close() }()
+
+		outputs = append(outputs, file)
+	}
+
+	lines := bufio.NewReader(in)
+
+	for {
+		line, readErr := lines.ReadString('\n')
+
+		if line != "" {
+			line = m.apply(strings.TrimSuffix(line, "\n")) + "\n"
+
+			outputs = slices.DeleteFunc(outputs, func(w io.Writer) bool {
+				_, err := io.WriteString(w, line)
+				failures = errors.Join(failures, err)
+
+				return err != nil
+			})
+		}
+
+		if readErr != nil {
+			return failures
+		}
+	}
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -178,33 +414,44 @@ type liveProbe struct {
 	out        io.Writer
 	sleep      func(context.Context, time.Duration) error
 
-	// secrets holds every value redact masks, longest first so that one
-	// secret inside another cannot leave the rest of it readable.
-	secrets []string
+	mask *masker
+
+	// dir is the script's work directory, or empty.
+	dir string
+
+	// unsettled is set when a domain add got no clear answer, so the domain
+	// may still appear after a listing that lacks it.
+	unsettled bool
+
+	// foreign holds names under the test domain that someone else added while
+	// a check ran.
+	foreign map[string]bool
+
+	// verdict reports whether a verdict was printed.
+	verdict bool
 
 	// rateLimited collects every 429 a domain change drew.
 	rateLimited []*liveResponse
 }
 
 func newLiveProbe(cfg liveConfig, baseURL string, out io.Writer) *liveProbe {
-	p := &liveProbe{
+	return &liveProbe{
 		cfg:     cfg,
 		baseURL: baseURL,
 		out:     out,
-		sleep:   sleepContext,
+		sleep:   liveSleep,
+		mask:    newMasker(cfg),
+		foreign: map[string]bool{},
 		httpClient: &http.Client{
 			// Go re-sends custom headers, X-API-Key included, to whatever
 			// host a redirect names.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
-
-	p.addSecret(cfg.server)
-	p.addSecret(cfg.username)
-	p.addSecret(cfg.apiKey)
-
-	return p
 }
+
+// liveSleep waits between requests. Tests replace it.
+var liveSleep = sleepContext
 
 func sleepContext(ctx context.Context, d time.Duration) error {
 	select {
@@ -216,36 +463,17 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (p *liveProbe) addSecret(secret string) {
-	p.secrets = append(p.secrets, secret)
-
-	// A response body may echo the value back JSON-escaped.
-	if quoted, err := json.Marshal(secret); err == nil {
-		p.secrets = append(p.secrets, strings.Trim(string(quoted), `"`))
-	}
-
-	slices.SortFunc(p.secrets, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
-}
-
-// redact masks every secret in text. The test domain is set aside first: a
-// username that is part of it would otherwise be masked there, which garbles
-// the record and gives the username away.
-func (p *liveProbe) redact(text string) string {
-	const domainMark = "\x01"
-
-	text = strings.ReplaceAll(text, p.cfg.domain, domainMark)
-
-	for _, secret := range p.secrets {
-		text = strings.ReplaceAll(text, secret, "[redacted]")
-	}
-
-	return strings.ReplaceAll(text, domainMark, p.cfg.domain)
-}
-
 // printf is the only way a probe writes output.
 func (p *liveProbe) printf(format string, args ...any) {
 	// A lost terminal must not stop a check before it has cleaned up.
-	_, _ = io.WriteString(p.out, p.redact(fmt.Sprintf(format, args...))+"\n")
+	_, _ = io.WriteString(p.out, p.mask.apply(fmt.Sprintf(format, args...))+"\n")
+}
+
+// printVerdict prints the line a check ends with. The script takes a check
+// without one as failed.
+func (p *liveProbe) printVerdict(format string, args ...any) {
+	p.verdict = true
+	p.printf("VERDICT: "+format, args...)
 }
 
 // liveError is the error object of a failed envelope, with the retry_after
@@ -258,14 +486,25 @@ type liveError struct {
 }
 
 type liveResponse struct {
-	status int
-	header http.Header
-	body   []byte
-	data   json.RawMessage
-	err    liveError
+	status  int
+	header  http.Header
+	body    string // masked, so that it can be cut short safely
+	data    json.RawMessage
+	success *bool // nil when the body is no envelope
+	err     liveError
 }
 
-func (r *liveResponse) ok() bool { return r.status >= 200 && r.status < 300 }
+// ok reports whether the request succeeded. A 2xx whose envelope says
+// otherwise did not.
+func (r *liveResponse) ok() bool {
+	return r.status >= 200 && r.status < 300 && (r.success == nil || *r.success)
+}
+
+// unclear reports whether the request may have taken effect, or may still do
+// so, although it did not succeed.
+func (r *liveResponse) unclear() bool {
+	return !r.ok() && (r.status < 300 || r.status >= 500 || r.status == http.StatusRequestTimeout)
+}
 
 func (r *liveResponse) String() string {
 	text := fmt.Sprintf("HTTP %d", r.status)
@@ -287,9 +526,32 @@ func (r *liveResponse) String() string {
 	return text
 }
 
-// owns reports whether name is the test domain or a name under it.
-func (p *liveProbe) owns(name string) bool {
+// normalizeDomain gives a listed name the one spelling names are compared in.
+func normalizeDomain(name string) string {
+	return strings.TrimSuffix(strings.ToLower(name), ".")
+}
+
+// under reports whether name ends in the test domain, well-formed or not.
+func (p *liveProbe) under(name string) bool {
 	return name == p.cfg.domain || strings.HasSuffix(name, "."+p.cfg.domain)
+}
+
+// owns reports whether name is the test domain or a name under it. It must
+// also be a plain host name: a listed "live.example?x=.<test domain>" ends the
+// same way, and in a URL it would address live.example.
+func (p *liveProbe) owns(name string) bool {
+	return p.under(name) && e2eDomainRE.MatchString(name)
+}
+
+// domainPath returns the URL path of a domain, or of something below it.
+func domainPath(name string, below ...string) string {
+	path := "/domains/" + pathSeg(name)
+
+	for _, segment := range below {
+		path += "/" + pathSeg(segment)
+	}
+
+	return path
 }
 
 // inScope reports whether a request stays inside the test domain. Listing the
@@ -332,6 +594,8 @@ func (p *liveProbe) do(ctx context.Context, method, path string, body map[string
 	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout)
 	defer cancel()
 
+	// #nosec G704 -- baseURL is a constant outside tests; inScope has just
+	// checked the path.
 	req, err := http.NewRequestWithContext(reqCtx, method, p.baseURL+path, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
@@ -346,7 +610,7 @@ func (p *liveProbe) do(ctx context.Context, method, path string, body map[string
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.httpClient.Do(req) // #nosec G704 -- as above
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", method, path, err)
 	}
@@ -358,14 +622,22 @@ func (p *liveProbe) do(ctx context.Context, method, path string, body map[string
 	}
 
 	var env struct {
-		Data  json.RawMessage `json:"data"`
-		Error liveError       `json:"error"`
+		Success *bool           `json:"success"`
+		Data    json.RawMessage `json:"data"`
+		Error   liveError       `json:"error"`
 	}
 
 	// A body that is no envelope is left for String to show as it came.
 	_ = json.Unmarshal(raw, &env)
 
-	return &liveResponse{status: resp.StatusCode, header: resp.Header, body: raw, data: env.Data, err: env.Error}, nil
+	return &liveResponse{
+		status:  resp.StatusCode,
+		header:  resp.Header,
+		body:    p.mask.apply(string(raw)),
+		data:    env.Data,
+		success: env.Success,
+		err:     env.Error,
+	}, nil
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -376,42 +648,87 @@ func (p *liveProbe) do(ctx context.Context, method, path string, body map[string
 const maxDomainTries = 6
 
 // run brackets a check with the two halves of the cleanup promise: it starts
-// only when nothing exists under the test domain, so everything found there
+// only when nothing exists under the test domain, so what is found there
 // afterwards is the check's own and is removed.
 func (p *liveProbe) run(ctx context.Context, check func(context.Context) error) (err error) {
 	if err := p.requireAbsent(ctx); err != nil {
 		return err
 	}
 
-	defer func() { err = errors.Join(err, p.sweep()) }()
+	defer func() {
+		if err != nil && !p.verdict {
+			p.printVerdict("INCONCLUSIVE - %v", err)
+		}
+
+		err = errors.Join(err, p.sweep())
+	}()
 
 	return check(ctx)
 }
 
 // ownedDomains lists the account's domains at or under the test domain,
 // longest first so that sub-names go before their parent. The other names are
-// live and are never printed.
+// live, so it has them masked in all later output.
+//
+// It fails closed: whatever is not plainly a list of names is an error, never
+// an empty account.
 func (p *liveProbe) ownedDomains(ctx context.Context) ([]string, error) {
 	resp, err := p.do(ctx, http.MethodGet, "/domains", nil)
 	if err != nil {
 		return nil, err
 	}
 
+	// Neither error quotes the response, which may name live domains that
+	// nothing masks yet.
 	if !resp.ok() {
-		return nil, fmt.Errorf("listing domains: %s", resp)
+		return nil, fmt.Errorf("listing domains failed: HTTP %d", resp.status)
 	}
 
-	var names []string
+	var listed []string
 
-	// The body is not quoted in the error, because it lists live domains.
-	if err := json.Unmarshal(resp.data, &names); err != nil || names == nil {
-		return nil, errors.New("listing domains: the response holds no list of names")
+	if err := json.Unmarshal(resp.data, &listed); err != nil || listed == nil || resp.success == nil {
+		return nil, errors.New("listing domains failed: the response holds no list of names")
 	}
 
-	names = slices.DeleteFunc(names, func(name string) bool { return !p.owns(name) })
-	slices.SortFunc(names, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	var owned, others []string
 
-	return names, nil
+	malformed := 0
+
+	for _, raw := range listed {
+		name := normalizeDomain(raw)
+
+		if p.owns(name) {
+			owned = append(owned, name)
+
+			continue
+		}
+
+		if p.under(name) {
+			malformed++
+		}
+
+		others = append(others, raw, name)
+	}
+
+	for _, name := range others {
+		p.mask.add(name, maskDomain)
+	}
+
+	if p.dir != "" {
+		// #nosec G703 -- the script's own work directory
+		if err := os.WriteFile(filepath.Join(p.dir, liveNamesFile), []byte(strings.Join(others, "\n")), 0o600); err != nil {
+			return nil, fmt.Errorf("saving the names to mask: %w", err)
+		}
+	}
+
+	if malformed > 0 {
+		return nil, fmt.Errorf("the account lists %d name(s) that end in %s but are not valid host names; they are left alone, check the panel",
+			malformed, p.cfg.domain)
+	}
+
+	slices.SortFunc(owned, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+
+	return owned, nil
 }
 
 func (p *liveProbe) requireAbsent(ctx context.Context) error {
@@ -421,8 +738,8 @@ func (p *liveProbe) requireAbsent(ctx context.Context) error {
 	}
 
 	if len(names) > 0 {
-		return fmt.Errorf("already on the account: %s. A check removes everything under its test domain, "+
-			"so it starts only when nothing is there; remove it or use a new e2e name", strings.Join(names, ", "))
+		return fmt.Errorf("already on the account: %s. Cleanup removes everything under the test domain, "+
+			"so a check starts only when nothing is there; remove it or use a new e2e name", strings.Join(names, ", "))
 	}
 
 	return nil
@@ -431,7 +748,14 @@ func (p *liveProbe) requireAbsent(ctx context.Context) error {
 // sweep removes every domain at or under the test domain and confirms it is
 // gone. It takes no context, so an interrupt cannot stop it.
 func (p *liveProbe) sweep() error {
-	const rounds = 4
+	const (
+		maxFailures = 4
+
+		// An add that got no clear answer is watched for as long as a request
+		// may take (defaultTimeout).
+		settleRounds = 3
+		settleWait   = 10 * time.Second
+	)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -440,29 +764,45 @@ func (p *liveProbe) sweep() error {
 
 	var left error
 
-	for round := range rounds {
-		// The second round confirms the first; only a later one is a retry.
-		if round > 1 {
-			_ = p.sleep(ctx, 5*time.Second)
-		}
+	quiet, failures := 0, 0
 
+	for failures < maxFailures {
 		names, err := p.ownedDomains(ctx)
-		if err != nil {
+
+		names = slices.DeleteFunc(names, func(name string) bool { return p.foreign[name] })
+
+		switch {
+		case err != nil:
 			left = err
+			failures++
 
-			continue
-		}
+			_ = p.sleep(ctx, 5*time.Second)
 
-		if len(names) == 0 {
+		case len(names) > 0:
+			left = fmt.Errorf("still on the account: %s", strings.Join(names, ", "))
+			failures++
+
+			for _, name := range names {
+				_, _ = p.changeDomain(ctx, http.MethodDelete, name)
+			}
+
+		case p.unsettled && quiet < settleRounds:
+			if quiet == 0 {
+				p.printf("cleanup: an add may still take effect; watching for %s", settleRounds*settleWait)
+			}
+
+			quiet++
+
+			_ = p.sleep(ctx, settleWait)
+
+		case len(p.foreign) > 0:
+			return fmt.Errorf("left alone, because this check did not add it: %s",
+				strings.Join(slices.Sorted(maps.Keys(p.foreign)), ", "))
+
+		default:
 			p.printf("cleanup: confirmed, nothing is left")
 
 			return nil
-		}
-
-		left = fmt.Errorf("still on the account: %s", strings.Join(names, ", "))
-
-		for _, name := range names {
-			_, _ = p.changeDomain(ctx, http.MethodDelete, name)
 		}
 	}
 
@@ -474,7 +814,7 @@ func (p *liveProbe) sendDomainChange(ctx context.Context, method, name string) (
 		return p.do(ctx, method, "/domains", map[string]any{"domain": name})
 	}
 
-	return p.do(ctx, method, "/domains/"+name, nil)
+	return p.do(ctx, method, domainPath(name), nil)
 }
 
 // noteDomainChange prints the outcome of a domain change and keeps a 429.
@@ -482,6 +822,10 @@ func (p *liveProbe) noteDomainChange(method, name string, resp *liveResponse, er
 	verb := "add"
 	if method == http.MethodDelete {
 		verb = "remove"
+	}
+
+	if method == http.MethodPost && (err != nil || resp.unclear()) {
+		p.unsettled = true
 	}
 
 	if err != nil {
@@ -492,8 +836,13 @@ func (p *liveProbe) noteDomainChange(method, name string, resp *liveResponse, er
 
 	p.printf("%s %s -> %s", verb, name, resp)
 
-	if resp.status == http.StatusTooManyRequests {
+	switch {
+	case resp.status == http.StatusTooManyRequests:
 		p.rateLimited = append(p.rateLimited, resp)
+
+	case resp.status == http.StatusConflict && method == http.MethodPost:
+		// Nothing was there when the check started, so this one is not ours.
+		p.foreign[name] = true
 	}
 }
 
@@ -540,9 +889,13 @@ func (p *liveProbe) addTestDomain(ctx context.Context) error {
 	}
 
 	if !resp.ok() {
-		p.printf("VERDICT: INCONCLUSIVE - the test domain could not be added")
+		p.printVerdict("INCONCLUSIVE - the test domain could not be added")
 
-		return fmt.Errorf("adding %s: %s (does its ownership TXT record exist?)", p.cfg.domain, resp)
+		if resp.status == http.StatusUnprocessableEntity {
+			return fmt.Errorf("adding %s: %s (does its ownership TXT record exist?)", p.cfg.domain, resp)
+		}
+
+		return fmt.Errorf("adding %s: %s", p.cfg.domain, resp)
 	}
 
 	return nil
@@ -564,19 +917,19 @@ func (p *liveProbe) mailboxPassword(length int) string {
 	}
 
 	password := b.String()[:length]
-	p.addSecret(password)
+	p.mask.addSecret(password)
 
 	return password
 }
 
 func (p *liveProbe) mailboxPath(user string) string {
-	return "/domains/" + p.cfg.domain + "/email-accounts/" + user
+	return domainPath(p.cfg.domain, "email-accounts", user)
 }
 
 func (p *liveProbe) createMailbox(ctx context.Context, user string, body map[string]any) (*liveResponse, error) {
 	body["username"] = user
 
-	return p.do(ctx, http.MethodPost, "/domains/"+p.cfg.domain+"/email-accounts", body)
+	return p.do(ctx, http.MethodPost, domainPath(p.cfg.domain, "email-accounts"), body)
 }
 
 // removeMailbox deletes a mailbox, interrupted or not. A failure is only
@@ -608,14 +961,15 @@ func (s limitStep) honored() bool {
 }
 
 // decided reports whether the step says anything about how MXroute treats
-// limit. A read that failed, or a write refused for another reason, does not.
+// limit. A read that failed does not, nor does a write that was refused for
+// another reason or that the server failed to handle.
 func (s limitStep) decided() bool {
 	switch s.write.status {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
 		return false
 	}
 
-	return s.observed != nil
+	return s.observed != nil && !s.write.unclear()
 }
 
 func (p *liveProbe) checkLimit(ctx context.Context) error {
@@ -638,7 +992,7 @@ func (p *liveProbe) checkLimit(ctx context.Context) error {
 
 	if !resp.ok() {
 		p.printf("create mailbox %s with limit 5000 -> %s", user, resp)
-		p.printf("VERDICT: INCONCLUSIVE - the mailbox could not be created")
+		p.printVerdict("INCONCLUSIVE - the mailbox could not be created")
 
 		return errors.New("creating the mailbox failed")
 	}
@@ -714,17 +1068,18 @@ func (p *liveProbe) limitVerdict(steps []limitStep) error {
 	}
 
 	switch {
-	case len(ignored) > 0:
-		p.printf("VERDICT: NOT RELIABLE - limit held at %d of %d writes; not at: %s",
-			len(honored), len(steps), strings.Join(ignored, ", "))
-
 	case len(undecided) > 0:
-		p.printf("VERDICT: INCONCLUSIVE - no answer at: %s", strings.Join(undecided, ", "))
+		p.printVerdict("INCONCLUSIVE - limit held at %d of %d writes; no clear answer at: %s",
+			len(honored), len(steps), strings.Join(undecided, ", "))
 
 		return errors.New("the limit check did not reach a verdict")
 
+	case len(ignored) > 0:
+		p.printVerdict("NOT RELIABLE - limit held at %d of %d writes; not at: %s",
+			len(honored), len(steps), strings.Join(ignored, ", "))
+
 	default:
-		p.printf("VERDICT: HONORED - limit held at all %d writes", len(steps))
+		p.printVerdict("HONORED - limit held at all %d writes", len(steps))
 	}
 
 	return nil
@@ -766,12 +1121,12 @@ func (p *liveProbe) checkPassword(ctx context.Context) error {
 	summary := strings.Join(results, "; ")
 
 	if !decided {
-		p.printf("VERDICT: INCONCLUSIVE - %s", summary)
+		p.printVerdict("INCONCLUSIVE - %s", summary)
 
 		return errors.New("the password check did not reach a verdict")
 	}
 
-	p.printf("VERDICT: %s", summary)
+	p.printVerdict("%s", summary)
 
 	return nil
 }
@@ -883,21 +1238,21 @@ func (p *liveProbe) printResponse(resp *liveResponse) {
 	for _, key := range slices.Sorted(maps.Keys(resp.header)) {
 		for _, value := range resp.header[key] {
 			if key == "Set-Cookie" {
-				value = "[redacted]"
+				value = maskSecret
 			}
 
 			p.printf("  %s: %s", key, value)
 		}
 	}
 
-	p.printf("  body: %s", bytes.TrimSpace(resp.body))
+	p.printf("  body: %s", strings.TrimSpace(resp.body))
 }
 
 func (p *liveProbe) cooldownVerdict() error {
 	total := len(p.rateLimited)
 
 	if total == 0 {
-		p.printf("VERDICT: INCONCLUSIVE - no HTTP 429 was seen")
+		p.printVerdict("INCONCLUSIVE - no HTTP 429 was seen")
 
 		return errors.New("the cooldown check saw no 429")
 	}
@@ -922,8 +1277,141 @@ func (p *liveProbe) cooldownVerdict() error {
 		}
 	}
 
-	p.printf("VERDICT: %d HTTP 429 seen; Retry-After on %d, X-RateLimit-Reset on %d, code %s on %d, error.retry_after on %d",
+	p.printVerdict("%d HTTP 429 seen; Retry-After on %d, X-RateLimit-Reset on %d, code %s on %d, error.retry_after on %d",
 		total, retryAfter, reset, errCodeRateLimited, code, bodyRetry)
+
+	return nil
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Check: spam writes
+
+// spamWriteTests are the acceptance tests the spam check runs, with the
+// summaries the provider gives an error of the write each of them tests.
+var spamWriteTests = []struct {
+	name   string
+	writes []string
+}{
+	{"TestAccSpamSettingsResource", []string{"Error applying spam settings"}},
+	{"TestAccSpamBlacklistEntryResource", []string{"Error creating spam blacklist entry", "Error deleting spam blacklist entry"}},
+	{"TestAccSpamWhitelistEntryResource", []string{"Error creating spam whitelist entry", "Error deleting spam whitelist entry"}},
+}
+
+const domainAddError = "Error creating domain"
+
+var httpStatusRE = regexp.MustCompile(`\(HTTP (\d{3})\)`)
+
+// spamError is one Terraform error in the test log: its text, which starts
+// with the summary, and the HTTP status in it, if any.
+type spamError struct {
+	text, status string
+}
+
+// parseSpamLog returns each test's result and the errors printed under it.
+func parseSpamLog(log string) (results map[string]string, failures map[string][]spamError) {
+	results, failures = map[string]string{}, map[string][]spamError{}
+
+	var pending strings.Builder
+
+	for line := range strings.Lines(log) {
+		rest, isResult := strings.CutPrefix(line, "--- ")
+		if !isResult {
+			pending.WriteString(line)
+
+			continue
+		}
+
+		result, rest, _ := strings.Cut(rest, ": ")
+		name, _, _ := strings.Cut(rest, " ")
+		results[name] = result
+
+		// Terraform wraps its error text, so match on the unwrapped log.
+		text := strings.Join(strings.Fields(pending.String()), " ")
+		pending.Reset()
+
+		for _, block := range strings.Split(text, "Error: ")[1:] {
+			failure := spamError{text: block}
+
+			if match := httpStatusRE.FindStringSubmatch(block); match != nil {
+				failure.status = match[1]
+			}
+
+			failures[name] = append(failures[name], failure)
+		}
+	}
+
+	return results, failures
+}
+
+// finishSpam gives the verdict on the acceptance tests Terraform has just run
+// and removes what they left. The log decides, not the tests' exit status: a
+// skipped test succeeds as a passed one does.
+func (p *liveProbe) finishSpam() error {
+	log, err := os.ReadFile(filepath.Join(p.dir, "spam.log")) // #nosec G703 -- the script's own work directory
+	if err != nil {
+		p.printVerdict("INCONCLUSIVE - the test log cannot be read")
+	} else {
+		err = p.spamVerdict(string(log))
+	}
+
+	// Nothing here can tell whether Terraform's last add was answered.
+	p.unsettled = true
+
+	return errors.Join(err, p.sweep())
+}
+
+func (p *liveProbe) spamVerdict(log string) error {
+	results, failures := parseSpamLog(log)
+
+	var outcomes, unexplained []string
+
+	passed := 0
+
+	for _, test := range spamWriteTests {
+		outcome := cmp.Or(results[test.name], "DID NOT RUN")
+		rejected := false
+
+		for _, failure := range failures[test.name] {
+			if strings.HasPrefix(failure.text, domainAddError) && failure.status == "409" {
+				p.foreign[p.cfg.domain] = true
+			}
+
+			isWrite := slices.ContainsFunc(test.writes, func(summary string) bool {
+				return strings.HasPrefix(failure.text, summary)
+			})
+
+			rejected = rejected || (isWrite && failure.status == "500")
+		}
+
+		switch {
+		case outcome == "PASS":
+			passed++
+
+		case outcome == "FAIL" && rejected:
+			outcome = "FAIL (the spam write got HTTP 500)"
+
+		default:
+			unexplained = append(unexplained, test.name)
+		}
+
+		outcomes = append(outcomes, test.name+" "+outcome)
+	}
+
+	summary := strings.Join(outcomes, "; ")
+
+	switch {
+	case len(unexplained) > 0:
+		p.printVerdict("INCONCLUSIVE - %s. No spam write is shown to work or to get HTTP 500 in: %s",
+			summary, strings.Join(unexplained, ", "))
+
+		return errors.New("the spam check did not reach a verdict; read the errors above")
+
+	case passed == len(spamWriteTests):
+		p.printVerdict("spam writes WORK - %s", summary)
+
+	default:
+		p.printVerdict("spam writes STILL FAIL with HTTP 500 - %s", summary)
+	}
 
 	return nil
 }

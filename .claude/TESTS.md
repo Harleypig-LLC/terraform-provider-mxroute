@@ -55,20 +55,30 @@ see [ADR 0004](../adr/0004-no-live-acceptance-tests-in-ci.md).
 
 `bin/live-checks` answers questions about the live API that neither the spec
 nor a fake server can settle (#92 - live-account checks). It is **manual
-only**: the maintainer runs it, it refuses to start when `CI` is set, and an
-agent never runs it.
+only**: the maintainer runs it, it refuses to start when `CI` is set or
+without a terminal, and an agent never runs it.
 
 ```sh
-export MXROUTE_TEST_DOMAIN=e2e-<run>.harleydev.com   # plus the credentials
+export MXROUTE_TEST_DOMAIN='e2e-<run>.harleydev.com'   # plus the credentials
 bin/live-checks <spam|limit|cooldown|password|all>
 ```
 
+`<run>` is a label of your choice, made of lowercase letters, digits and
+hyphens, that does not start or end with a hyphen.
+
 `bin/live-checks --help` documents each check, the environment and the exit
-codes. It asks for the test domain to be typed before it contacts the account,
-removes what it created, and prints a record ending in a `VERDICT` line, with
-the credentials masked, to paste into the issue.
+codes. A run asks you to type the test domain before it contacts the account,
+and removes what it created. It prints a record that ends in a `VERDICT` line,
+and saves the same text to a file it names. Credentials and the account's
+other domains are masked in the record, so it can be pasted into the issue
+after a read-through.
+
+The `spam` check needs the real Terraform binary from *A real Terraform
+binary* in [CONVENTIONS.md](CONVENTIONS.md), and finds it there by default. It
+also takes an OpenTofu binary through `TF_ACC_TERRAFORM_PATH`.
 
 The checks are Go test code in `internal/provider/live_checks_test.go`, so
 they share the acceptance suite's domain guard and never ship in the provider.
 A plain `go test ./...` skips them, and so does the `TF_ACC=1` run in CI; the
-`live_checks_*_test.go` files beside it test them against a fake API.
+`live_checks_*_test.go` files beside it test them, and the script, against a
+fake API.
