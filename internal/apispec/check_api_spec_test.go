@@ -17,13 +17,17 @@ import (
 const (
 	snapshotSpec = "openapi: 3.0.3\ninfo:\n  title: Old\n"
 	changedSpec  = "openapi: 3.0.3\ninfo:\n  title: New\n"
+	errorPage    = "<!DOCTYPE html>\n<html><body>Down for maintenance</body></html>\n"
+
+	// keptFile is where the cases that pass -o keep the fetched copy.
+	keptFile = "kept.yaml"
 )
 
 // TestCheckAPISpec pins the exit-code contract callers rely on: 0 in sync,
 // 1 drift, 2 the check could not run.
 func TestCheckAPISpec(t *testing.T) {
 	// Fatal rather than Skip: a skipped run would read as a tested script.
-	for _, tool := range []string{"bash", "curl", "diff"} {
+	for _, tool := range []string{"bash", "curl", "diff", "grep"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Fatalf("bin/check-api-spec needs %s: %v", tool, err)
 		}
@@ -39,10 +43,14 @@ func TestCheckAPISpec(t *testing.T) {
 		// diffStub, when set, is a script that shadows the real diff.
 		diffStub         string
 		unwritableStdout bool
+		unwritableStderr bool
 
 		wantCode   int
 		wantStdout []string
 		wantStderr string
+
+		// wantKept is the content of keptFile; empty means no such file.
+		wantKept string
 	}{
 		{
 			name:       "in sync",
@@ -109,6 +117,34 @@ func TestCheckAPISpec(t *testing.T) {
 			wantCode:         2,
 			wantStderr:       "cannot write to stdout",
 		},
+		{
+			name:       "output keeps the compared copy",
+			url:        srv.URL + "/changed",
+			args:       []string{"-o", keptFile},
+			wantCode:   1,
+			wantStdout: []string{"\n+  title: New\n"},
+			wantKept:   changedSpec,
+		},
+		{
+			name:       "error page served with HTTP 200",
+			url:        srv.URL + "/error-page",
+			args:       []string{"-o", keptFile},
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:             "failed fetch with stderr unwritable",
+			url:              srv.URL + "/not-found",
+			unwritableStderr: true,
+			wantCode:         2,
+		},
+		{
+			name:             "usage error with stderr unwritable",
+			url:              srv.URL + "/same",
+			args:             []string{"--no-such-option"},
+			unwritableStderr: true,
+			wantCode:         2,
+		},
 	}
 
 	for _, tt := range tests {
@@ -138,16 +174,20 @@ func TestCheckAPISpec(t *testing.T) {
 				"MXROUTE_OPENAPI_URL=" + tt.url,
 			}
 
-			if tt.unwritableStdout {
-				// A read-only descriptor fails every write, and unlike
-				// /dev/full it exists outside Linux.
-				readOnly, err := os.Open(snapshot)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer readOnly.Close()
+			// A read-only descriptor fails every write, and unlike /dev/full
+			// it exists outside Linux.
+			readOnly, err := os.Open(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer readOnly.Close()
 
+			if tt.unwritableStdout {
 				cmd.Stdout = readOnly
+			}
+
+			if tt.unwritableStderr {
+				cmd.Stderr = readOnly
 			}
 
 			var exitErr *exec.ExitError
@@ -177,10 +217,30 @@ func TestCheckAPISpec(t *testing.T) {
 				t.Errorf("snapshot was modified, now:\n%s", got)
 			}
 
+			checkKept(t, filepath.Join(root, keptFile), tt.wantKept)
+
 			if t.Failed() {
 				t.Logf("stdout:\n%s\nstderr:\n%s", &stdout, &stderr)
 			}
 		})
+	}
+}
+
+// checkKept verifies the copy -o left at path; an empty want means no file
+// may be there.
+func checkKept(t *testing.T, path, want string) {
+	t.Helper()
+
+	if want == "" {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %s: %v, want no such file", keptFile, err)
+		}
+
+		return
+	}
+
+	if got := readFile(t, path); got != want {
+		t.Errorf("kept copy = %q, want %q", got, want)
 	}
 }
 
@@ -196,6 +256,10 @@ func newSpecServer(t *testing.T) *httptest.Server {
 
 	mux.HandleFunc("/changed", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(changedSpec))
+	})
+
+	mux.HandleFunc("/error-page", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(errorPage))
 	})
 
 	mux.HandleFunc("/empty", func(http.ResponseWriter, *http.Request) {})
