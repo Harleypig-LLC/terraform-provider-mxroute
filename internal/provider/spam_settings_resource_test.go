@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"testing"
 
@@ -43,10 +44,19 @@ func testAccCheckSpamSettingsDestroy(_ *terraform.State) error {
 // limitation*); a provisioned mailbox does not help. The spam data-source
 // reads are unaffected and stay covered. Remove the skip once MXroute fixes
 // the writes; the `@`-containing entries will then also exercise the DELETE
-// path-encoding, still unverified.
+// path-encoding, still unverified. `bin/live-checks spam` lifts the skip to
+// test that.
 func skipSpamWriteKnownLimitation(t *testing.T) {
 	t.Helper()
-	t.Skip("spam writes 500 on the MXroute API — known limitation (see CONVENTIONS); reads are covered")
+
+	skip, err := spamWriteGate(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if skip {
+		t.Skip("spam writes 500 on the MXroute API — known limitation (see CONVENTIONS); reads are covered")
+	}
 }
 
 func TestAccSpamSettingsResource(t *testing.T) {

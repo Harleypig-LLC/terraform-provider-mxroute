@@ -50,3 +50,25 @@ a required `MXROUTE_TEST_DOMAIN` (it has no default; the operator picks the
 names, credential loading, and a confirmation gate before it
 touches the live account. Live tests run **on demand** this way, never in CI —
 see [ADR 0004](../adr/0004-no-live-acceptance-tests-in-ci.md).
+
+## Live checks
+
+`bin/live-checks` answers questions about the live API that neither the spec
+nor a fake server can settle (#92 - live-account checks). It is **manual
+only**: the maintainer runs it, it refuses to start when `CI` is set, and an
+agent never runs it.
+
+```sh
+export MXROUTE_TEST_DOMAIN=e2e-<run>.harleydev.com   # plus the credentials
+bin/live-checks <spam|limit|cooldown|password|all>
+```
+
+`bin/live-checks --help` documents each check, the environment and the exit
+codes. It asks for the test domain to be typed before it contacts the account,
+removes what it created, and prints a record ending in a `VERDICT` line, with
+the credentials masked, to paste into the issue.
+
+The checks are Go test code in `internal/provider/live_checks_test.go`, so
+they share the acceptance suite's domain guard and never ship in the provider.
+A plain `go test ./...` skips them, and so does the `TF_ACC=1` run in CI; the
+`live_checks_*_test.go` files beside it test them against a fake API.
