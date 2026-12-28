@@ -116,3 +116,43 @@ jobs:
           TF_ACC: "1"
         run: go test -v -cover ./internal/provider/
         timeout-minutes: 10
+
+  # The same account-free tests under OpenTofu. A separate job, so the
+  # Terraform check names stay as they are.
+  test-opentofu:
+    name: 'Acceptance Tests: OpenTofu ${{ matrix.opentofu }}'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # OpenTofu versions — write-only attributes arrived in 1.11.
+        opentofu:
+          - '1.11.*'
+          - '1.12.*'
+          - '1.13.*'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ matrix.opentofu }}
+          tofu_wrapper: false
+      - run: go mod download
+      # No MXROUTE credentials or test domain, for the reason given in the
+      # Terraform job above. `tofu version` fails the step when tofu is
+      # missing: with an empty TF_ACC_TERRAFORM_PATH the test framework would
+      # quietly use a Terraform binary instead. The host is required: the
+      # framework also offers the provider under the legacy "-" namespace,
+      # which OpenTofu accepts only on its own registry host.
+      - env:
+          TF_ACC: "1"
+          TF_ACC_PROVIDER_HOST: registry.opentofu.org
+        run: |
+          tofu version
+          TF_ACC_TERRAFORM_PATH="$(command -v tofu)" go test -v -cover ./internal/provider/
+        timeout-minutes: 10

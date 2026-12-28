@@ -29,16 +29,17 @@ USAGE
 
 #-----------------------------------------------------------------------------
 # Every failure goes through here: a bare `set -e` abort exits 1, which a
-# caller would read as drift.
+# caller would read as drift. The `|| :` keeps an unwritable stderr from
+# being that abort.
 die() {
-  printf 'check-api-spec: %s\n' "$1" >&2
+  printf 'check-api-spec: %s\n' "$1" >&2 || :
   exit 2
 }
 
 #-----------------------------------------------------------------------------
 usage_error() {
-  printf 'check-api-spec: %s\n\n' "$1" >&2
-  usage >&2
+  printf 'check-api-spec: %s\n\n' "$1" >&2 || :
+  usage >&2 || :
   exit 2
 }
 
@@ -85,6 +86,9 @@ curl -fsS --location --max-time 30 --output "$fetched" -- "$url" \
   || die "fetch failed: $url"
 
 [[ -s $fetched ]] || die "empty response: $url"
+
+# An error page can arrive with HTTP 200, and would be diffed as drift.
+grep -q '^openapi:' -- "$fetched" || die "not an OpenAPI document: $url"
 
 if [[ -n $output ]]; then
   # Not cp: that would carry over mktemp's 0600 mode.

@@ -6,11 +6,23 @@ ENHANCEMENTS:
 
 * resource/mxroute_domain: creating or destroying several domains in one run
   now works with MXroute's limit of one domain add or remove every 10 seconds
-  per account. The provider makes these changes one at a time and waits
-  whenever MXroute says it is too soon, so allow about 10 seconds per domain.
-  If the limit still blocks a change, for example because domains are also
-  being changed in the panel or by another Terraform run, the error now says
-  so and what to do.
+  per account on each server. The provider makes these changes one at a time
+  and waits whenever MXroute says it is too soon, so allow about 10 seconds
+  per domain. If the limit still blocks a change, for example because domains
+  are also being changed in the panel or by another Terraform run, the error
+  now says so and what to do.
+
+BUG FIXES:
+
+* provider: a request that is rate limited (HTTP 429) is now retried even when
+  the response does not carry MXroute's own error code, for example when a
+  proxy in front of the API answers with an empty response or an HTML page.
+  Previously such a request failed at once.
+* provider: a rate-limited response that says to wait 0 seconds, or gives a
+  reset time already past, no longer uses up all the retries at once. If
+  the response gives no other usable wait, the provider now waits 1 second
+  before the first retry and doubles the wait for each one after that. For a
+  domain add or remove it waits 10 seconds before every retry.
 
 NOTES:
 

@@ -4,11 +4,14 @@ page_title: "mxroute_domain Resource - mxroute"
 subcategory: ""
 description: |-
   Manages a mail domain on the MXroute account. MXroute exposes no in-place update for a domain, so changing domain replaces the resource.
+  MXroute allows one domain add or remove every 10 seconds per account on each server. The provider makes these changes one at a time, and waits and retries when MXroute says it is too soon, so allow about 10 seconds for each domain you add or remove. Replacing a domain is a remove and an add, so it counts as two changes.
 ---
 
 # mxroute_domain (Resource)
 
 Manages a mail domain on the MXroute account. MXroute exposes no in-place update for a domain, so changing `domain` replaces the resource.
+
+MXroute allows one domain add or remove every 10 seconds per account on each server. The provider makes these changes one at a time, and waits and retries when MXroute says it is too soon, so allow about 10 seconds for each domain you add or remove. Replacing a domain is a remove and an add, so it counts as two changes.
 
 ## Example Usage
 

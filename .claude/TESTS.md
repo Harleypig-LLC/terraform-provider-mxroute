@@ -13,13 +13,14 @@ test recipe. This file records what exists here.
    **real** MXroute resources against the **live account**. They mutate real
    state; run manually (`make testacc`), **never** in the default CI gate.
 
-A **complementary third tier lives out of repo**: harleydev's e2e suite
-(harleydev `e2e/mxroute.md`) applies the mxroute-foundation-fabric modules
-against real ephemeral resources — the provider's *applied* CRUD path through
-module composition. This repo's acceptance tests stay scoped to
-provider-internals the fabric can't surface (ImportState, write-only
-`password_wo`, error paths, data sources); the shared enabler is the verified
-test domain: an `e2e-<run>.harleydev.com` name, set in `MXROUTE_TEST_DOMAIN`.
+A **complementary third tier lives out of repo**, in harleydev, a separate,
+private repository of the maintainer's. Its e2e suite (`e2e/mxroute.md`
+there) applies the mxroute-foundation-fabric modules against real ephemeral
+resources — the provider's *applied* CRUD path through module composition.
+This repo's acceptance tests stay scoped to provider-internals the fabric
+can't surface (ImportState, write-only `password_wo`, error paths, data
+sources); the shared enabler is the verified test domain: an
+`e2e-<run>.harleydev.com` name, set in `MXROUTE_TEST_DOMAIN`.
 Recipe skills: `terraform-provider-patterns` (this repo's acceptance tier),
 `terraform-e2e-patterns` (the apply-mode e2e tier).
 
@@ -41,14 +42,24 @@ go test ./...      # unit (credential-free)
 make testacc       # acceptance (TF_ACC=1; needs `. bin/set_env` from harleydev)
 ```
 
+The acceptance suite needs a real Terraform binary, which is provisioned by
+hand: see *A real Terraform binary* in [CONVENTIONS.md](CONVENTIONS.md) for
+the folder and the steps. For a bare `make testacc`, set
+`TF_ACC_TERRAFORM_PATH` to that binary's full path; without it, the tests use
+the first `terraform` on `PATH`. harleydev's runner, described next, looks for
+`$HOME/.cache/tf-acc/terraform` and does not read `XDG_CACHE_HOME`. If
+`XDG_CACHE_HOME` is set to anything but `$HOME/.cache`, set
+`TF_ACC_TERRAFORM_PATH` for the runner too.
+
 For the acceptance suite, prefer harleydev's
 **`bin/mxroute-provider-testacc`** over a bare `make testacc`: it bakes in the
-run-mechanics — a **real** terraform binary via `TF_ACC_TERRAFORM_PATH` (the
-PATH `terraform` is a docker wrapper that breaks plugin-testing's reattach),
-a required `MXROUTE_TEST_DOMAIN` (it has no default; the operator picks the
-`e2e-<run>.harleydev.com` name), the allow-list guard that accepts only such
-names, credential loading, and a confirmation gate before it
-touches the live account. Live tests run **on demand** this way, never in CI —
+run-mechanics — a **real** terraform binary via `TF_ACC_TERRAFORM_PATH` (on
+the maintainer's machine, the PATH `terraform` is a docker wrapper that breaks
+plugin-testing's reattach), a required `MXROUTE_TEST_DOMAIN` (it has no
+default; the operator picks the `e2e-<run>.harleydev.com` name), the
+allow-list guard that accepts only such names, credential loading, and a
+confirmation gate before it touches the live account. Live tests run
+**on demand** this way, never in CI —
 see [ADR 0004](../adr/0004-no-live-acceptance-tests-in-ci.md).
 
 ## Live checks

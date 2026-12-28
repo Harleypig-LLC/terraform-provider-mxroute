@@ -30,6 +30,20 @@ repos:
     hooks:
       - id: yamllint
 
+  - repo: https://github.com/koalaman/shellcheck-precommit
+    rev: v0.12.0
+    hooks:
+      - id: shellcheck
+        # The import.sh files are documentation snippets that tfplugindocs
+        # renders verbatim, so they carry no shebang to name a shell.
+        exclude: ^examples/.*/import\.sh$
+
+  - repo: https://github.com/scop/pre-commit-shfmt
+    rev: v3.15.0-1
+    hooks:
+      - id: shfmt-docker
+        args: [--diff, -i, "2", -ci, -bn, -sr]
+
   - repo: https://github.com/igorshubovych/markdownlint-cli
     rev: v0.48.0
     hooks:
