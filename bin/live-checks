@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+#
+# Run the live MXroute account checks by hand.
+# Run with --help for usage, the environment it needs and the exit codes.
+
+# A trace would print the credentials.
+set +x
+
+set -euo pipefail
+
+usage() {
+  cat << 'USAGE'
+Usage: live-checks <spam|limit|cooldown|password|all>
+       live-checks -h | --help
+
+Run one check, or all four, against the live MXroute account. Every check
+adds real domains or mailboxes under the test domain, removes them again, and
+prints a plain-text record ending in a VERDICT line.
+
+The record is also saved to a file, named at the start and the end of the run,
+so there is no need to pipe the output. Credentials and the account's other
+domains are masked in it. Read it through before pasting it into an issue all
+the same: IP addresses are not masked, and a username that is the start of a
+public name is masked inside that name too, which shows its outline.
+
+Checks:
+  spam      run the three spam-write acceptance tests with their
+            known-limitation skip lifted. They go through Terraform and the
+            provider's own API client, not through the guard that keeps the
+            other checks' requests inside the test domain.
+  limit     create a mailbox with a send limit, then change the limit once
+            without a password and five times with one, reading the limit back
+            after every write
+  cooldown  add, then remove, five domains at once and record the headers and
+            body of the HTTP 429 responses
+  password  create mailboxes with passwords of 64, 65 and 72 bytes
+  all       spam, limit, password, then cooldown
+
+Environment:
+  MXROUTE_SERVER, MXROUTE_USERNAME, MXROUTE_API_KEY
+                          credentials (required, never printed)
+  MXROUTE_TEST_DOMAIN     an e2e-<run>.harleydev.com name (required). <run> is
+                          a label of your choice: lowercase letters, digits
+                          and hyphens, not starting or ending with a hyphen.
+  TF_ACC_TERRAFORM_PATH   the binary for the spam check: a real Terraform,
+                          1.11 or newer, or OpenTofu; not a docker wrapper.
+                          To set one up, see .claude/CONVENTIONS.md, "A real
+                          Terraform binary".
+                          (default: ${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc/terraform)
+  TF_ACC_PROVIDER_HOST    passed on to the spam check. When it is not set and
+                          the binary is OpenTofu, which needs it, the check
+                          uses registry.opentofu.org.
+
+Before running:
+  - The test domain needs its MXroute ownership TXT record in DNS.
+  - The cooldown check uses the test domain and four names under it,
+    cd1.<test domain> to cd4.<test domain>. A name without its own TXT record
+    may be refused with HTTP 422; the check is written to work with the test
+    domain alone.
+  - Nothing may exist on the account at or under the test domain. Cleanup
+    removes everything there, so a check refuses to start if it finds
+    anything.
+
+You are asked to type the test domain, at the terminal, before anything
+contacts the account. Ctrl-C stops a check and still runs its cleanup; wait
+for that to finish. The script refuses to run when CI is set.
+
+Exit codes:
+  0  every check reached a verdict and cleaned up
+  1  a check reached no verdict, was interrupted, or could not confirm its
+     cleanup, or part of the output was lost
+  2  refused, before anything contacted the account
+USAGE
+}
+
+#-----------------------------------------------------------------------------
+die() {
+  printf 'live-checks: %s\n' "$1" >&2
+  exit 2
+}
+
+#-----------------------------------------------------------------------------
+# Print a line to stdout and to the record. A closed stdout is only noted, so
+# that it cannot stop the script before the cleanup.
+say() {
+  printf '%s\n' "$1" 2> /dev/null || output_lost=1
+  printf '%s\n' "$1" >> "$record" || output_lost=1
+}
+
+#-----------------------------------------------------------------------------
+# Copy stdin to stdout, to the record and to the log file $1, with everything
+# secret masked. The masking is in Go, shared with the checks.
+filter() {
+  trap '' INT QUIT TERM HUP PIPE
+
+  MXROUTE_LIVE_CHECK=filter MXROUTE_LIVE_CHECK_DIR=$work \
+    MXROUTE_LIVE_CHECK_LOG=$1 MXROUTE_LIVE_CHECK_RECORD=$record \
+    "$work/live.test" -test.run '^TestLiveCheck$' 3>&1 > /dev/null 2>&1
+}
+
+#-----------------------------------------------------------------------------
+# Run mode $1 of TestLiveCheck. It must also print a line that starts with $2:
+# a test binary that runs no test at all succeeds too.
+live_mode() {
+  local -a codes
+
+  MXROUTE_LIVE_CHECK=$1 MXROUTE_LIVE_CHECK_CONFIRMED=$confirmed \
+    MXROUTE_LIVE_CHECK_DIR=$work \
+    "$work/live.test" -test.run '^TestLiveCheck$' 2>&1 \
+    | filter "$work/$1.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
+
+  ((! ${codes[1]:-1})) || output_lost=1
+
+  ((! codes[0])) || return 1
+
+  if ! grep -q "^$2" "$work/$1.log"; then
+    say "live-checks: $1 ended without its result line"
+    return 1
+  fi
+}
+
+#-----------------------------------------------------------------------------
+# Run the spam-write acceptance tests. Their result is read from the log.
+run_spam_tests() {
+  local names=(
+    TestAccSpamSettingsResource
+    TestAccSpamBlacklistEntryResource
+    TestAccSpamWhitelistEntryResource
+  )
+
+  local pattern
+  pattern=$(
+    IFS='|'
+    printf '^(%s)$' "${names[*]}"
+  )
+
+  # Terraform and the test framework write unmasked logs where these say.
+  unset "${!TF_LOG@}" "${!TF_ACC_LOG@}"
+
+  if [[ -z ${TF_ACC_PROVIDER_HOST:-} && $terraform_version == *OpenTofu* ]]; then
+    export TF_ACC_PROVIDER_HOST=registry.opentofu.org
+    say "OpenTofu binary: using TF_ACC_PROVIDER_HOST=$TF_ACC_PROVIDER_HOST"
+  fi
+
+  say 'The spam tests run through Terraform and the provider client, outside the request guard of the other checks.'
+
+  local -a codes
+
+  # An interrupted Terraform leaves its temporary files, so they go where the
+  # script removes everything at its end.
+  TF_ACC=1 TF_ACC_TERRAFORM_PATH=$terraform \
+    TMPDIR=$work TF_ACC_TEMP_DIR=$work \
+    MXROUTE_LIVE_CHECK=spam MXROUTE_LIVE_CHECK_CONFIRMED=$confirmed \
+    "$work/live.test" -test.v -test.run "$pattern" 2>&1 \
+    | filter "$work/spam.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
+
+  ((! ${codes[1]:-1})) || output_lost=1
+}
+
+#-----------------------------------------------------------------------------
+run_check() {
+  say ''
+  say "=== live check: $1 ($MXROUTE_TEST_DOMAIN) ==="
+
+  if [[ $1 != spam ]]; then
+    live_mode "$1" 'VERDICT: '
+    return
+  fi
+
+  live_mode absent 'absent: confirmed' || return 1
+
+  ((! interrupted)) || return 1
+
+  run_spam_tests
+
+  # Terraform normally destroys what the tests add; this covers a failed
+  # destroy and an interrupted run, so a second Ctrl-C must not stop it.
+  (
+    trap '' INT QUIT TERM HUP
+    live_mode spam-finish 'VERDICT: ' && ((! output_lost))
+  )
+}
+
+#-----------------------------------------------------------------------------
+if (($# != 1)); then
+  usage >&2
+  exit 2
+fi
+
+case $1 in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+
+  spam | limit | cooldown | password) checks=("$1") ;;
+
+  all) checks=(spam limit password cooldown) ;;
+
+  *)
+    printf 'live-checks: unknown check: %s\n\n' "$1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+[[ -z ${CI:-} ]] || die 'CI is set; live checks are run by hand only'
+
+[[ -n ${MXROUTE_TEST_DOMAIN:-} ]] || die 'MXROUTE_TEST_DOMAIN is not set'
+[[ -n ${MXROUTE_SERVER:-} ]] || die 'MXROUTE_SERVER is not set'
+[[ -n ${MXROUTE_USERNAME:-} ]] || die 'MXROUTE_USERNAME is not set'
+[[ -n ${MXROUTE_API_KEY:-} ]] || die 'MXROUTE_API_KEY is not set'
+
+if [[ ${checks[0]} == spam ]]; then
+  terraform=${TF_ACC_TERRAFORM_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc/terraform}
+
+  [[ -f $terraform && -x $terraform ]] \
+    || die "no Terraform binary at $terraform; set TF_ACC_TERRAFORM_PATH to a real one"
+
+  # The tests run it from directories of their own.
+  [[ $terraform == /* ]] || terraform=$PWD/$terraform
+
+  # Nothing is confirmed yet, so it gets no credentials.
+  terraform_version=$(
+    env -u MXROUTE_SERVER -u MXROUTE_USERNAME -u MXROUTE_API_KEY \
+      "$terraform" version 2> /dev/null
+  ) \
+    || die "$terraform does not run: its version command failed"
+fi
+
+{ : < /dev/tty; } 2> /dev/null \
+  || die 'no terminal to confirm at; live checks are run by hand only'
+
+repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) \
+  || die 'cannot locate the repository root'
+
+# From here a closed output must not stop the script. Ignoring the signal turns
+# a write to it into an error.
+trap '' PIPE
+
+work=$(mktemp -d) || die 'cannot create a temporary directory'
+
+trap 'rm -rf -- "$work"' EXIT
+
+# A compiled binary, because `go test` would stand between Ctrl-C and the
+# check's own cleanup.
+go -C "$repo_root" test -c -o "$work/live.test" ./internal/provider \
+  || die 'cannot build the checks'
+
+confirmed=''
+interrupted=0
+output_lost=0
+record=$work/record
+
+# The Go guard holds the only pattern for the test domain.
+live_mode guard 'guard: passed' || die 'refused; the reason is above'
+
+# The terminal itself, so that no pipe can answer.
+{
+  printf 'About to run against the LIVE MXroute account: %s\n' "${checks[*]}"
+  printf 'Type the test domain (%s) to continue: ' "$MXROUTE_TEST_DOMAIN"
+} > /dev/tty
+
+read -r confirmed < /dev/tty || :
+
+[[ $confirmed == "$MXROUTE_TEST_DOMAIN" ]] || die 'not confirmed'
+
+record=$(mktemp "${TMPDIR:-/tmp}/live-checks-record.XXXXXX") \
+  || die 'cannot create the record file'
+
+printf 'Saving the record to %s\n' "$record" > /dev/tty || :
+
+# From here Ctrl-C is only noted, so that the cleanup after it still runs. A
+# trapped signal keeps its default action in the checks themselves.
+trap 'interrupted=1' INT QUIT TERM HUP
+
+exit_status=0
+
+for check in "${checks[@]}"; do
+  run_check "$check" || exit_status=1
+
+  if ((interrupted)); then
+    exit_status=1
+    break
+  fi
+done
+
+if ((output_lost)); then
+  exit_status=1
+  printf 'live-checks: part of the output was lost\n' >&2 2> /dev/null || :
+fi
+
+printf '\nThe record is in %s\n' "$record" >&2 2> /dev/null || :
+
+exit "$exit_status"
