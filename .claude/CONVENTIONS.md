@@ -110,11 +110,20 @@ Either way, replace `api/openapi.yaml` with the whole fetched copy
 (`bin/check-api-spec -o FILE` keeps one) **in the same change** as the code
 and exclusions it drives. See [`api/README.md`](../api/README.md).
 
+**Re-check every entry in `api/EXCLUSIONS.md`** against the changelog and its
+release pages at the start of API-facing work, whatever the check returns, in
+sync included, and on every drift found outside a status report. An excluded
+change is already in the snapshot, so MXroute can release it without the check
+showing anything. When a release entry now shows an excluded change as live,
+bring the change into the provider and remove its entry from the list. If the
+changelog cannot be read, decide nothing and say so.
+
 **Every repo status report runs this check.** It is the integrity guard this
 repo adds to the `repo-status` skill: whenever a status of this repo is
 requested, run the `api-spec-check` skill after the last step of `repo-status`
 and add the **API spec** row — in sync, drift, or not read. A status report
-without that row is incomplete.
+without that row is incomplete. The report does not read the changelog or
+re-check the exclusions.
 
 ## Resource conventions
 

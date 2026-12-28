@@ -25,3 +25,20 @@ reseller-capable account is available.
   per-user quota PATCH. If it does not, the settable `mxroute_reseller_user`
   quota input is a misleading no-op and should become `Computed` (as
   `demon-tf-provider-mxroute` models it).
+
+## Date-form `Retry-After` header
+
+`ICEBOX:` Retry-After HTTP-date — **trigger: MXroute, or a proxy in front of
+it, is seen sending a date in `Retry-After`, or the spec declares one.**
+Deferred 2026-12-28. When a request is rate limited (HTTP 429,
+`RATE_LIMITED`), the API client reads `Retry-After` only as a whole number of
+seconds (delay-seconds). HTTP also allows a calendar date there (HTTP-date),
+which the client ignores, as if the header were missing. The retry wait then
+comes from `X-RateLimit-Reset` or, if that is missing too, from exponential
+backoff (1, 2, then 4 seconds). A domain add or remove never backs off: it
+waits until the reset time or for the 10-second cooldown, whichever is longer.
+Every wait is capped at 60 seconds.
+
+The spec's `RateLimited` response declares the header as an integer, and
+nothing is known to send the date form. The parsing is in
+`retryAfterFromHeaders` in `internal/provider/client.go`.
