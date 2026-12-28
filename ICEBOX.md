@@ -16,11 +16,12 @@ reseller-capable account is available.
 
 - **`mxroute_reseller_user` `username` bounds.** Add
   `stringvalidator.LengthBetween(1, 10)` + `RegexMatches(^[a-z0-9_]+$)` in
-  `reseller_user_resource.go`. The constraint is prose-only in the spec
-  `description` ("1-10 chars, lowercase letters, numbers, underscores") with
-  no `minLength`/`maxLength`/`pattern` keyword (`openapi.yaml:1191`) — confirm
-  the exact bounds live before enforcing, so the validator can't reject a
-  username the API accepts.
+  `reseller_user_resource.go`. The constraint is on `username` in the request
+  body of `POST /reseller/users` (`api/openapi.yaml`). It is prose-only, in
+  the `description` ("1-10 chars, lowercase letters, numbers, underscores"),
+  with no `minLength`/`maxLength`/`pattern` keyword. Confirm the exact bounds
+  live before enforcing, so the validator can't reject a username the API
+  accepts.
 - **Per-user quota PATCH.** Determine whether the reseller API accepts a
   per-user quota PATCH. If it does not, the settable `mxroute_reseller_user`
   quota input is a misleading no-op and should become `Computed` (as
