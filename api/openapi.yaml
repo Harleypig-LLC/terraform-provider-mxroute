@@ -40,6 +40,26 @@ info:
     username to manage users or packages. The reseller and all impersonated
     targets share the reseller's rate-limit bucket on that server.
 
+    ### Native staging provider
+
+    A registered Farpoint staging node accepts its selector or `farpoint.mxrouting.net`
+    in `X-Server`. Use the complete scoped customer key in `X-API-Key`. Account
+    passwords work when the owner’s password API policy permits them. Browser
+    two-factor sign-in and this stateless password policy are independent.
+    The panel and node check the requested resource scope. Owned-child pipe
+    access also requires the reseller’s `delegate` grant. Rate limits use the
+    registered node and credential owner for both selector forms.
+
+    Supported operations are account quota, domain list and detail, mail-hosting
+    changes, receive-only domain pointers, mailbox CRUD, reseller package listing, and owned-child listing,
+    detail, creation, password and quota changes, package assignment, suspension,
+    reinstatement and termination. Other native operations return 501. The
+    WHMCS integration requires `reseller:packages:read`, `reseller:users:read`
+    and `reseller:users:write`. Missing or disallowed credentials return 401
+    or 403. A mailbox create is conditional on the name being free (409 on
+    conflict), and updating a missing mailbox returns 404. After a timeout or
+    503, read the resource to check its current state before retrying.
+
     ```bash
     curl 'https://api.mxroute.com/domains' \
       -H 'X-Server: eagle.mxlogin.com' \
@@ -54,8 +74,23 @@ info:
     | Read (GET) | 200 requests/minute |
     | Write (POST, PATCH, DELETE) | 60 requests/minute |
     | Bulk/import | 10 requests/minute |
+    | Add or remove a domain | 1 change every 10 seconds, shared by both operations |
 
-    Rate limit headers are included in every response:
+    Wait 10 seconds between any two requests to `POST /domains`
+    or `DELETE /domains/{domain}`, even for different domains. The panel and
+    all API keys share this limit per account on each server. When a reseller
+    acts for a user, the limit applies to both accounts. Changing users still
+    counts against the reseller's allowance.
+
+    The wait starts when a validated request is sent to the mail server, even
+    if the server rejects it or times out. Requests blocked by the cooldown
+    do not restart it. Domain reads, pointers and mail settings are unaffected.
+
+    On **HTTP 429** (`RATE_LIMITED`), wait the number of seconds in the
+    `Retry-After` header or `error.retry_after` before retrying. The general
+    write limit also applies. The `X-RateLimit-*` headers describe the general
+    API allowance.
+
     - `X-RateLimit-Limit`: Maximum requests allowed
     - `X-RateLimit-Remaining`: Requests remaining in window
     - `X-RateLimit-Reset`: Unix timestamp when limit resets
@@ -81,7 +116,8 @@ info:
     - `NOT_FOUND` - Resource not found
     - `CONFLICT` - Resource already exists
     - `BUSINESS_ERROR` - Business logic violation (e.g., limit reached)
-    - `RATE_LIMITED` - Too many requests
+    - `RATE_LIMITED` - Wait `error.retry_after` seconds before retrying
+    - `SERVICE_UNAVAILABLE` - The service cannot complete the request right now
     - `SERVER_ERROR` - Internal server error
 
   version: 1.0.0
@@ -180,6 +216,10 @@ components:
             field:
               type: string
               example: domain
+            retry_after:
+              type: integer
+              minimum: 1
+              description: Seconds to wait before retrying. Present only on HTTP 429.
 
     Domain:
       type: object
@@ -192,6 +232,8 @@ components:
           example: true
         ssl_enabled:
           type: boolean
+          nullable: true
+          description: Null when the provider does not report domain certificate state.
           example: true
         pointers:
           type: array
@@ -213,6 +255,7 @@ components:
           example: 1024
         usage:
           type: number
+          nullable: true
           description: Current usage in MB
           example: 256.5
         limit:
@@ -221,6 +264,7 @@ components:
           example: 9600
         sent:
           type: integer
+          nullable: true
           description: Emails sent today
           example: 42
         suspended:
@@ -244,6 +288,7 @@ components:
 
     DomainPointer:
       type: object
+      required: [pointer, target, type]
       properties:
         pointer:
           type: string
@@ -255,6 +300,22 @@ components:
         target:
           type: string
           example: example.com
+        verified:
+          type: boolean
+          description: Farpoint reports false until it confirms TXT proof and applies the pointer.
+        verification:
+          type: object
+          description: Publish this exact DNS record for a pending Farpoint claim.
+          required: [type, name, value]
+          properties:
+            type:
+              type: string
+              enum: [TXT]
+            name:
+              type: string
+              example: _mxroute-verify.alias.com
+            value:
+              type: string
 
     DnsInfo:
       type: object
@@ -330,6 +391,7 @@ components:
           example: john@example.com
         domain:
           type: string
+          nullable: true
           example: example.com
         package:
           type: string
@@ -345,6 +407,8 @@ components:
               nullable: true
             used:
               type: number
+              nullable: true
+              description: Measured usage in MiB, or null when unavailable.
             unlimited:
               type: boolean
 
@@ -416,12 +480,14 @@ components:
               message: Resource not found
 
     RateLimited:
-      description: Rate limit exceeded
+      description: Wait the indicated number of seconds before trying again.
       headers:
         Retry-After:
           schema:
             type: integer
-          description: Seconds until rate limit resets
+            minimum: 1
+          description: Seconds to wait, rounded up. Matches error.retry_after.
+          example: 7
       content:
         application/json:
           schema:
@@ -430,7 +496,20 @@ components:
             success: false
             error:
               code: RATE_LIMITED
-              message: Too many requests. Please try again later.
+              message: You can add or remove one domain every 10 seconds. Try again in 7 seconds.
+              retry_after: 7
+
+    DomainChangeUnavailable:
+      description: The domain change could not be safely submitted. Try again later.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            success: false
+            error:
+              code: SERVICE_UNAVAILABLE
+              message: Domain changes are temporarily unavailable. Please try again later.
 
 security:
   - serverAuth: []
@@ -533,7 +612,10 @@ paths:
 
     post:
       summary: Create domain
-      description: Add a new domain to the account.
+      description: |
+        Add a new domain to the account. You can add or remove one domain every
+        10 seconds across the panel and API. This limit is shared with
+        `DELETE /domains/{domain}`. On HTTP 429, wait for `Retry-After` seconds.
       tags: [Domains]
       requestBody:
         required: true
@@ -566,6 +648,10 @@ paths:
                         type: boolean
         '409':
           description: Domain already exists
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/DomainChangeUnavailable'
 
   /domains/{domain}:
     parameters:
@@ -594,11 +680,18 @@ paths:
 
     delete:
       summary: Delete domain
-      description: Remove a domain from the account
+      description: |
+        Remove a domain from the account. You can add or remove one domain every
+        10 seconds across the panel and API. This limit is shared with
+        `POST /domains`. On HTTP 429, wait for `Retry-After` seconds.
       tags: [Domains]
       responses:
         '204':
           description: Domain deleted
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/DomainChangeUnavailable'
 
   /domains/{domain}/mail-status:
     parameters:
@@ -637,6 +730,7 @@ paths:
 
     get:
       summary: List domain pointers
+      description: On Farpoint, requires domains:read and returns both pending and verified pointers for the owned, verified primary domain.
       tags: [Domain Pointers]
       responses:
         '200':
@@ -655,6 +749,11 @@ paths:
 
     post:
       summary: Create domain pointer
+      description: |
+        Farpoint requires `domains:write`. A new claim returns 202 with the TXT owner and value in `data.verification`.
+        Publish that record, then repeat the same POST to check proof. A 201 confirms the verified pointer has been applied.
+        Concurrent retries of a pending claim can confirm the same activation. A later POST for an active pointer returns 409.
+        Farpoint routes incoming mail through the primary domain. Use the primary mailbox address for login and sending.
       tags: [Domain Pointers]
       requestBody:
         required: true
@@ -670,11 +769,30 @@ paths:
                   example: alias.com
                 alias:
                   type: boolean
-                  description: If true, creates an alias. If false, creates a redirect.
+                  description: True creates an alias. False requests a redirect on DirectAdmin. Farpoint supports incoming mail aliases only.
                   default: true
       responses:
         '201':
           description: Pointer created
+        '202':
+          description: Farpoint claim pending TXT verification. Publish the returned record and repeat the POST.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/DomainPointer'
+        '409':
+          description: The pointer already exists or the claim conflicts with the current domain state.
+        '422':
+          description: The pointer allowance is full or the name is reserved.
+        '501':
+          description: Farpoint does not support the requested redirect.
+        '503':
+          description: State or DNS is temporarily unavailable. Observe Retry-After and reload the collection when permitted before retrying.
 
   /domains/{domain}/pointers/{pointer}:
     parameters:
@@ -691,6 +809,7 @@ paths:
 
     delete:
       summary: Delete domain pointer
+      description: Farpoint requires domains:write. Removing a pending or verified pointer frees its slot. Repeated removal on the same owned target is supported.
       tags: [Domain Pointers]
       responses:
         '204':
@@ -739,9 +858,9 @@ paths:
                   example: your_mailbox
                 password:
                   type: string
-                  description: Must be 8–72 characters and meet the selected mail server's character and strength requirements.
+                  description: DirectAdmin mailbox passwords must be 8–64 bytes in UTF-8 and meet the mail server's character and strength requirements.
                   minLength: 8
-                  maxLength: 72
+                  maxLength: 64
                 quota:
                   type: integer
                   description: Storage quota in MB (0 = unlimited)
@@ -800,9 +919,9 @@ paths:
               properties:
                 password:
                   type: string
-                  description: New password (8–72 characters). Must also meet the selected mail server's character and strength requirements. Omit to keep the current password.
+                  description: New DirectAdmin mailbox password (8–64 bytes in UTF-8). Must meet the mail server's character and strength requirements. Omit to keep the current password.
                   minLength: 8
-                  maxLength: 72
+                  maxLength: 64
                 quota:
                   type: integer
                   description: New quota in MB
@@ -1258,15 +1377,18 @@ paths:
                     type: string
                   total_used:
                     type: integer
+                    nullable: true
                     description: Total bytes used
                   total_limit:
                     type: integer
                     description: Quota limit in bytes (0 = unlimited)
                   percent_used:
                     type: number
+                    nullable: true
                     description: Usage as percentage of limit
                   breakdown:
                     type: object
+                    nullable: true
                     description: Usage by category in bytes
                     properties:
                       email:
@@ -1290,6 +1412,7 @@ paths:
                         type: string
                   updated_at:
                     type: string
+                    nullable: true
                     format: date-time
 
   /quota/email:

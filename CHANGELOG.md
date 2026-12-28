@@ -1,3 +1,23 @@
+## Unreleased
+
+Compatibility: targets MXroute API 1.x.
+
+ENHANCEMENTS:
+
+* resource/mxroute_domain: creating or destroying several domains in one run
+  now works with MXroute's limit of one domain add or remove every 10 seconds
+  per account. The provider makes these changes one at a time and waits
+  whenever MXroute says it is too soon, so allow about 10 seconds per domain.
+  If the limit still blocks a change, for example because domains are also
+  being changed in the panel or by another Terraform run, the error now says
+  so and what to do.
+
+NOTES:
+
+* The provider has been reviewed against the MXroute API spec as served on
+  2026-12-28. Spec changes that MXroute's changelog does not yet show as live
+  are not implemented; `api/EXCLUSIONS.md` in the repository lists them.
+
 ## 1.1.1
 
 Compatibility: targets MXroute API 1.x.

@@ -67,6 +67,12 @@ mailbox objects.
   `RequiresReplace` = delete + create).
 - **`mxroute_domain` update** is only the `mail-status` toggle — `mail_hosting`
   is the sole mutable attribute; `domain` itself is `RequiresReplace`.
+- **`mxroute_domain` create and delete share a cooldown** — the API allows one
+  domain to be added or removed every 10 seconds per account on each server,
+  counting `POST /domains` and `DELETE /domains/{domain}` together. The client
+  sends these requests one at a time. One made too soon gets a `429` with a
+  `Retry-After` header, and the client waits and retries, so adding or
+  removing several domains in one apply is slow.
 - **`Domain.pointers` shape** — the OpenAPI spec declares `pointers` as an
   array of strings, but the live `GET /domains/{domain}` returns it as an
   **object keyed by pointer name** once the domain has any pointer (an empty
@@ -82,5 +88,6 @@ mailbox objects.
 
 **Every** MXroute API endpoint is now mapped to a resource or data source —
 the four former `list`-GET gaps are covered by the plural data sources above.
-Keep it that way: when the API gains an endpoint, add the resource/data source
-and a row here.
+Keep it that way: when an MXroute release makes a new endpoint live, add the
+resource/data source and a row here. Spec changes the provider deliberately
+leaves out are listed in [`api/EXCLUSIONS.md`](api/EXCLUSIONS.md).

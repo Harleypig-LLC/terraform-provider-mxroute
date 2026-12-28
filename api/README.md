@@ -1,8 +1,9 @@
 # MXroute API spec snapshot
 
 [`openapi.yaml`](openapi.yaml) is a **committed snapshot** of the official
-MXroute OpenAPI 3 document, the source of truth this provider is built
-against. It backs [`../API-MAPPING.md`](../API-MAPPING.md) (the endpoint ↔
+MXroute OpenAPI 3 document: the last one reviewed. The provider is built
+against it, except for the changes listed in [`EXCLUSIONS.md`](EXCLUSIONS.md).
+The snapshot backs [`../API-MAPPING.md`](../API-MAPPING.md) (the endpoint ↔
 resource map) and every schema/`required`-array decision in the provider.
 
 Keeping a copy in-repo means the provider's design intent is pinned to a
@@ -24,24 +25,49 @@ rely on that number to detect change.**
 
 ## Checking our copy against the official one
 
-Fetch the live spec and **diff the two files**. Compare *content*, not the
-`info.version` string — upstream can edit a path, body, or `required` array
-without bumping `info.version`, so a version match does **not** prove the
-specs are identical:
+Run the check from the repository root:
 
 ```sh
-curl -sS https://api.mxroute.com/openapi.yaml -o /tmp/mxroute-openapi.yaml
-diff -u api/openapi.yaml /tmp/mxroute-openapi.yaml
+bin/check-api-spec
 ```
 
-- **No output** — our snapshot matches the official spec; nothing to do.
-- **Any diff** — the upstream API changed. Review the hunks, then:
-  1. Update the provider for any behavioral change (a new/changed path, a
-     shifted `required` array, a new enum value, …).
-  2. Refresh [`../API-MAPPING.md`](../API-MAPPING.md) if endpoints moved.
-  3. Replace this snapshot with the fetched file (`cp /tmp/mxroute-openapi.yaml
-     api/openapi.yaml`) and commit it **with** the provider change, so the
-     snapshot and the code that consumes it move together.
+It fetches the live spec and diffs it against this snapshot, which it never
+modifies. It compares *content*, not the `info.version` string: upstream can
+edit a path, body, or `required` array without bumping `info.version`, so a
+version match does **not** prove the specs are identical.
 
-The agent runs this check per the "Tracking the API spec" convention in
-[`../.claude/CONVENTIONS.md`](../.claude/CONVENTIONS.md).
+| Exit | Meaning |
+|------|---------|
+| `0` | In sync; nothing to do. |
+| `1` | Drift; the diff is printed. |
+| `2` | The check could not run, which says nothing about the spec. |
+
+**Drift means the document moved, not that the live API did.** The official
+spec also carries staging and unreleased material, so each change is checked
+against the [MXroute changelog][changelog] before it reaches the provider.
+
+## When the spec has drifted
+
+1. Keep the fetched copy, so the spec you review is the spec you commit:
+
+   ```sh
+   bin/check-api-spec -o /tmp/mxroute-openapi.yaml
+   ```
+
+2. Compare each change in the diff against the changelog and the release
+   pages its sidebar lists.
+3. **A release entry shows it as live:** update the provider, and
+   [`../API-MAPPING.md`](../API-MAPPING.md) if the mapping changes.
+4. **No release entry shows it as live:** leave it out of the provider and
+   record it in [`EXCLUSIONS.md`](EXCLUSIONS.md).
+5. Check the entries already in `EXCLUSIONS.md` against the changelog too.
+   Those changes are already in the snapshot, so they no longer show up in
+   the diff. When one is merged into the provider, remove its entry.
+6. Replace `api/openapi.yaml` with the whole fetched copy, excluded changes
+   included, and commit it **with** the provider and exclusion changes, so
+   they move together.
+
+The same check is part of this repository's conventions: see "Tracking the
+API spec" in [`../.claude/CONVENTIONS.md`](../.claude/CONVENTIONS.md).
+
+[changelog]: https://docs.mxroute.com/docs/changelog/
