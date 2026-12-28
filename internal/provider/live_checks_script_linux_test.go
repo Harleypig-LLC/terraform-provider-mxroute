@@ -583,19 +583,23 @@ func TestLiveScript_outputReaderGone(t *testing.T) {
 		}
 	}
 
-	t.Run("head", func(t *testing.T) {
-		run := runLiveScript(t, scriptCase{
-			args:    []string{"all"},
-			command: `../../bin/live-checks "$@" 2>&1 | head -n 4; exit "${PIPESTATUS[0]}"`,
-			typed:   fakeLiveDomain + "\n",
+	// With one check the filter alone meets the closed output; with all of them
+	// the script's own lines do too.
+	for check, verdicts := range map[string]int{"limit": 1, "all": 4} {
+		t.Run("head, "+check, func(t *testing.T) {
+			run := runLiveScript(t, scriptCase{
+				args:    []string{check},
+				command: `../../bin/live-checks "$@" 2>&1 | head -n 4; exit "${PIPESTATUS[0]}"`,
+				typed:   fakeLiveDomain + "\n",
+			})
+
+			assertCleaned(t, run)
+
+			if got := strings.Count(run.record, "\nVERDICT: "); got != verdicts {
+				t.Errorf("the record holds %d verdicts, want %d:\n%s", got, verdicts, run.record)
+			}
 		})
-
-		assertCleaned(t, run)
-
-		if got := strings.Count(run.record, "\nVERDICT: "); got != 4 {
-			t.Errorf("the record holds %d verdicts, want 4:\n%s", got, run.record)
-		}
-	})
+	}
 
 	t.Run("tee and Ctrl-C", func(t *testing.T) {
 		fake, started := interruptOnPatch()
