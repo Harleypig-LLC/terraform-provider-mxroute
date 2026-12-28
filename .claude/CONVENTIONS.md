@@ -30,11 +30,13 @@ An MIT-licensed Terraform provider for MXroute email hosting, built on
 
 **Known limitation — no SSL/certificate management.** The API exposes no
 operation to request or issue a TLS certificate; `ssl_enabled` is a
-response-only boolean on the domain (verified against `api/openapi.yaml` — no
+response-only field on the domain (verified against `api/openapi.yaml` — no
 POST/PATCH or AutoSSL trigger). Certificates are provisioned out-of-band (the
 MXroute/DirectAdmin panel), so `mxroute_domain.ssl_enabled` is read-only
 status the provider can only report — don't re-attempt building SSL management
-against this API.
+against this API. The spec also lets the field be null, which the provider
+reports as `false`: see *Response fields that may be null* in
+[`api/EXCLUSIONS.md`](../api/EXCLUSIONS.md).
 
 **Known limitation — `email_account.limit` is read-only.** Confirmed live: the
 API does **not** reliably honor a user-set `limit`. It **ignores** the value
@@ -149,9 +151,12 @@ the fix is usually a patch bump here.
 ## QA
 
 - **Format + lint:** golangci-lint v2 — `golangci-lint fmt` (gofumpt/goimports)
-  and `golangci-lint run`, config in `.golangci.yml`; pre-commit gates it
-  (`.pre-commit-config.yaml` + `.pre-commit-config-fix.yaml`), and CI is the
-  authoritative lint gate.
+  and `golangci-lint run`, config in `.golangci.yml`. CI's `Build` job is the
+  authoritative lint gate. Locally, only the fix config runs either command:
+  `pre-commit run --all-files --config .pre-commit-config-fix.yaml`, which
+  also applies the fixes it can. The default `.pre-commit-config.yaml` only
+  checks that `.golangci.yml` is valid, so a clean `pre-commit run` says
+  nothing about Go lint.
 - **Code smell / complexity:** `staticcheck` + `gocyclo` (min-complexity 20)
   run inside golangci-lint.
 - **Security:** `gosec` (SAST) inside golangci-lint; `govulncheck` (SCA / stdlib
