@@ -34,8 +34,8 @@ response-only field on the domain (verified against `api/openapi.yaml` — no
 POST/PATCH or AutoSSL trigger). Certificates are provisioned out-of-band (the
 MXroute/DirectAdmin panel), so `mxroute_domain.ssl_enabled` is read-only
 status the provider can only report — don't re-attempt building SSL management
-against this API. The spec also lets the field be null, which the provider
-reports as `false`: see *Response fields that may be null* in
+against this API. The spec also lets the field be null, and the provider
+reports a null as `false`; see *Response fields that may be null* in
 [`api/EXCLUSIONS.md`](../api/EXCLUSIONS.md).
 
 **Known limitation — `email_account.limit` is read-only.** Confirmed live: the
@@ -165,11 +165,12 @@ the fix is usually a patch bump here.
 - **Tests:** `go test -cover` (unit) + `terraform-plugin-testing` acceptance —
   see [TESTS.md](TESTS.md).
 - **Docs:** `tfplugindocs` via `go generate`, kept current. `make generate`
-  needs a **real** terraform on `PATH` — the docker-wrapped `terraform` fails
-  its `terraform fmt -recursive ../examples/` step with `No file or directory
-  at ../examples` (the wrapper only mounts the tool's cwd). Run it as *A real
-  Terraform binary* below gives it. (Same wrapper caveat as `make testacc`;
-  see [TESTS.md](TESTS.md).)
+  needs a **real** terraform on `PATH`. On the maintainer's machine, the
+  `terraform` on `PATH` is a docker wrapper, and it fails the
+  `terraform fmt -recursive ../examples/` step with `No file or directory at
+  ../examples` (the wrapper only mounts the tool's cwd). *A real Terraform
+  binary*, below, has the setup and the command. `make testacc` needs a real
+  binary too; see [TESTS.md](TESTS.md).
 
 ### A real Terraform binary
 
@@ -200,7 +201,7 @@ Then, from the repository root:
 PATH="${XDG_CACHE_HOME:-$HOME/.cache}/tf-acc:$PATH" make generate
 ```
 
-With the folder empty or missing, that command does not say so: it uses
+If the folder is empty or missing, `make generate` gives no warning: it uses
 whatever `terraform` comes next on `PATH`.
 
 ## Merge policy & versioning

@@ -57,9 +57,10 @@ verification. Publish the returned record and repeat the POST." To support
 this, `DomainPointer` gains `verified` and `verification` (the TXT record to
 publish), and `pointer`, `target` and `type` are marked as required in it.
 `POST /domains/{domain}/pointers` also gains `409`, `422`, `501` and `503`
-responses. The `503` means "State or DNS is temporarily unavailable" and says
-to "Observe Retry-After" before retrying. Redirects (`alias: false`) are
-described as DirectAdmin only: "Farpoint supports incoming mail aliases only."
+responses. The spec describes the `503` as "State or DNS is temporarily
+unavailable" and says to "Observe Retry-After" before retrying. Redirects
+(`alias: false`) are described as DirectAdmin only: "Farpoint supports
+incoming mail aliases only."
 
 - **Affects:** the `mxroute_pointer` resource and the `mxroute_pointers` data
   source. Neither exposes the new fields. The resource treats any successful
