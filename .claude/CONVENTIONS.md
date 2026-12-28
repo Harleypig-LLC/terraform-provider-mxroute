@@ -157,6 +157,9 @@ the fix is usually a patch bump here.
   also applies the fixes it can. The default `.pre-commit-config.yaml` only
   checks that `.golangci.yml` is valid, so a clean `pre-commit run` says
   nothing about Go lint.
+- **Shell scripts:** ShellCheck and `shfmt` run in the default pre-commit
+  config, and the fix config applies the `shfmt` formatting. ShellCheck skips
+  the `examples/**/import.sh` snippets, which are documentation.
 - **Code smell / complexity:** `staticcheck` + `gocyclo` (min-complexity 20)
   run inside golangci-lint.
 - **Security:** `gosec` (SAST) inside golangci-lint; `govulncheck` (SCA / stdlib
