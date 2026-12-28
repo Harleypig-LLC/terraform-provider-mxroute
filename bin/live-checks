@@ -108,9 +108,9 @@ live_mode() {
     "$work/live.test" -test.run '^TestLiveCheck$' 2>&1 \
     | filter "$work/$1.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
 
-  ((!${codes[1]:-1})) || output_lost=1
+  ((! ${codes[1]:-1})) || output_lost=1
 
-  ((!codes[0])) || return 1
+  ((! codes[0])) || return 1
 
   if ! grep -q "^$2" "$work/$1.log"; then
     say "live-checks: $1 ended without its result line"
@@ -150,7 +150,7 @@ run_spam_tests() {
     "$work/live.test" -test.v -test.run "$pattern" 2>&1 \
     | filter "$work/spam.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
 
-  ((!${codes[1]:-1})) || output_lost=1
+  ((! ${codes[1]:-1})) || output_lost=1
 }
 
 #-----------------------------------------------------------------------------
@@ -165,7 +165,7 @@ run_check() {
 
   live_mode absent 'absent: confirmed' || return 1
 
-  ((!interrupted)) || return 1
+  ((! interrupted)) || return 1
 
   run_spam_tests
 
@@ -173,7 +173,7 @@ run_check() {
   # destroy and an interrupted run, so a second Ctrl-C must not stop it.
   (
     trap '' INT TERM HUP
-    live_mode spam-finish 'VERDICT: ' && ((!output_lost))
+    live_mode spam-finish 'VERDICT: ' && ((! output_lost))
   )
 }
 

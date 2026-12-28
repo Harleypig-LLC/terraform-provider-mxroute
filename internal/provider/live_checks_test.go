@@ -1299,7 +1299,9 @@ var spamWriteTests = []struct {
 
 const domainAddError = "Error creating domain"
 
-var httpStatusRE = regexp.MustCompile(`\(HTTP (\d{3})\)`)
+// httpStatusRE matches both ways the provider's client reports a status:
+// "(HTTP 500)", and "(PATCH /path, HTTP 500)" for a body it cannot decode.
+var httpStatusRE = regexp.MustCompile(`[( ]HTTP (\d{3})\)`)
 
 // spamError is one Terraform error in the test log: its text, which starts
 // with the summary, and the HTTP status in it, if any.
