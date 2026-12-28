@@ -24,12 +24,30 @@ Read the script's own exit status, not that of a pipe it feeds:
 
 | Exit | Meaning | Report |
 |------|---------|--------|
-| `0` | in sync | The spec has not changed since the snapshot. |
-| `1` | drift | The spec changed. Summarise and classify the diff (below), then stop. |
-| `2` | could not run | *Not read*, with the script's error as the reason. |
+| `0` | in sync | The spec has not changed since the snapshot. At the start of API-facing work only, never for a status report, re-check the exclusions (below). |
+| `1` | drift | The spec changed. Summarise and classify the diff, re-check the exclusions (both below), then stop. For a status report, only summarise. |
+| `2` | could not run | *Not read*, with the script's error as the reason. At the start of API-facing work, still re-check the exclusions (below). |
 
 Any other status, or a missing script, is also *not read*. Never report *not
 read* as in sync or as drift: it says nothing about the API.
+
+## Re-check the exclusions
+
+Do this at the start of API-facing work, whatever the check returned, and on
+every drift found outside a status report. Never do it for a status report,
+drift or not. The snapshot already contains every excluded change, so MXroute
+can release one while the check still says *in sync*.
+
+Check **every** entry in [`api/EXCLUSIONS.md`](../../../api/EXCLUSIONS.md)
+against the [MXroute changelog][changelog], read as described in *On drift*,
+and report each one as:
+
+- **still unreleased** — no release entry shows it as live
+- **now released** — a *candidate to merge*; name the release
+- **unclassified** — the changelog, or a release page that might show it,
+  could not be read; give the reason
+
+Report only: do not edit `api/EXCLUSIONS.md` or the provider.
 
 ## On drift
 

@@ -38,13 +38,33 @@ version match does **not** prove the specs are identical.
 
 | Exit | Meaning |
 |------|---------|
-| `0` | In sync; nothing to do. |
+| `0` | In sync; no spec changes to review. |
 | `1` | Drift; the diff is printed. |
 | `2` | The check could not run, which says nothing about the spec. |
+
+Whatever the exit code, API-facing work also starts by
+[re-checking the exclusions](#re-checking-the-exclusions).
 
 **Drift means the document moved, not that the live API did.** The official
 spec also carries staging and unreleased material, so each change is checked
 against the [MXroute changelog][changelog] before it reaches the provider.
+
+## Re-checking the exclusions
+
+At the start of any API-facing work, check each entry in
+[`EXCLUSIONS.md`](EXCLUSIONS.md) against the [MXroute changelog][changelog]
+and the release pages its sidebar lists, whatever `bin/check-api-spec`
+returned. The step is easy to miss when the spec is in sync: excluded changes
+are already in the snapshot, so if MXroute releases one without touching the
+document, no diff shows it. A check that could not run does not excuse it
+either, because the changelog can still be read.
+
+When a release entry shows an excluded change as live, bring the change into
+the provider and remove it from the list; never mark it as moved. If the
+changelog cannot be read, decide nothing yet.
+
+Drift found at any other time calls for the same re-check, as step 5 below.
+A status report never does it, even when it finds drift.
 
 ## When the spec has drifted
 
