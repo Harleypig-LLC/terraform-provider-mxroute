@@ -77,7 +77,8 @@ type ClientConfig struct {
 	Username string
 	// APIKey is the API key sent as X-API-Key.
 	APIKey string
-	// HTTPClient overrides the default HTTP client (mainly for tests).
+	// HTTPClient overrides the default HTTP client (mainly for tests). It is
+	// copied, and the copy never follows redirects whatever its CheckRedirect.
 	HTTPClient *http.Client
 }
 
@@ -89,9 +90,15 @@ func NewClient(cfg ClientConfig) *Client {
 		baseURL = defaultBaseURL
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultTimeout}
+	httpClient := http.Client{Timeout: defaultTimeout}
+	if cfg.HTTPClient != nil {
+		httpClient = *cfg.HTTPClient
+	}
+
+	// On a redirect, net/http forwards the X-* authentication headers to the
+	// new host; it withholds only the standard ones such as Authorization.
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 
 	return &Client{
@@ -99,7 +106,7 @@ func NewClient(cfg ClientConfig) *Client {
 		server:     cfg.Server,
 		username:   cfg.Username,
 		apiKey:     cfg.APIKey,
-		httpClient: httpClient,
+		httpClient: &httpClient,
 
 		domainChangeSlot: make(chan struct{}, 1),
 	}
@@ -194,9 +201,9 @@ func pathSeg(s string) string {
 // "/domains" or "/domains/example.com/email-accounts"). When body is
 // non-nil it is JSON-encoded as the request body; when out is non-nil the
 // envelope's data field is unmarshaled into it. A success:false envelope,
-// a non-2xx status with an empty body, or any 429 without an envelope is
+// a 4xx or 5xx status with an empty body, or any 429 without an envelope is
 // returned as an *APIError; transport and decoding problems are returned as
-// wrapped errors.
+// wrapped errors. A redirect (3xx) is never followed and is always an error.
 //
 // A RATE_LIMITED (429) response is retried up to maxRateLimitRetries times,
 // waiting the interval the response advertises (Retry-After /
@@ -321,6 +328,11 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 		return fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		return fmt.Errorf("%s %s: unexpected redirect response (HTTP %d); the redirect was not followed, "+
+			"so that the MXroute credentials are not sent to another address", method, path, resp.StatusCode)
+	}
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
