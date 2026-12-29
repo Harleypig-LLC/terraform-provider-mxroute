@@ -95,11 +95,12 @@ func NewClient(cfg ClientConfig) *Client {
 		httpClient = *cfg.HTTPClient
 	}
 
-	// On a redirect, net/http forwards the X-* authentication headers to the
-	// new host; it withholds only the standard ones such as Authorization.
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
+	transport := httpClient.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
 	}
+
+	httpClient.Transport = noRedirectTransport{transport}
 
 	return &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),
@@ -110,6 +111,36 @@ func NewClient(cfg ClientConfig) *Client {
 
 		domainChangeSlot: make(chan struct{}, 1),
 	}
+}
+
+// noRedirectTransport removes the Location header from every redirect, which
+// leaves http.Client nothing to follow. Following one would forward the X-*
+// authentication headers to the new host: net/http withholds only the
+// standard ones, such as Authorization.
+//
+// CheckRedirect is not enough, because http.Client parses Location before
+// calling it and quotes a malformed one, query string included, in its error.
+type noRedirectTransport struct {
+	next http.RoundTripper
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t noRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if isRedirect(resp.StatusCode) {
+		resp.Header.Del("Location")
+	}
+
+	return resp, nil
+}
+
+// isRedirect reports whether status is in the 3xx class.
+func isRedirect(status int) bool {
+	return status >= http.StatusMultipleChoices && status < http.StatusBadRequest
 }
 
 // APIError is a structured MXroute API error — the "error" object of a
@@ -329,7 +360,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+	if isRedirect(resp.StatusCode) {
 		return fmt.Errorf("%s %s: unexpected redirect response (HTTP %d); the redirect was not followed, "+
 			"so that the MXroute credentials are not sent to another address", method, path, resp.StatusCode)
 	}

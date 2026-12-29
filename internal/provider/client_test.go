@@ -185,6 +185,9 @@ func TestDoRefusesRedirect(t *testing.T) {
 	}{
 		{"default client", nil},
 		{"injected client", &http.Client{}},
+		{"injected client that allows redirects", &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return nil },
+		}},
 	}
 
 	statuses := []int{
@@ -226,22 +229,69 @@ func TestDoRefusesRedirect(t *testing.T) {
 						t.Errorf("redirect target received %d requests, want 0", got)
 					}
 
-					if err == nil {
-						t.Fatal("Do returned nil, want a redirect error")
-					}
-
-					for _, want := range []string{fmt.Sprintf("HTTP %d", status), "redirect was not followed"} {
-						if !strings.Contains(err.Error(), want) {
-							t.Errorf("error %q does not mention %q", err, want)
-						}
-					}
-
-					if strings.Contains(err.Error(), "query-value") {
-						t.Errorf("error %q repeats the Location query string", err)
-					}
+					checkRedirectError(t, err, status)
 				})
 			}
 		}
+	}
+}
+
+// checkRedirectError checks that err reports a refused redirect without
+// repeating the "query-value" the tests put in the Location query string.
+func checkRedirectError(t *testing.T, err error, status int) {
+	t.Helper()
+
+	if err == nil {
+		t.Fatal("Do returned nil, want a redirect error")
+	}
+
+	for _, want := range []string{fmt.Sprintf("HTTP %d", status), "redirect was not followed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+
+	if strings.Contains(err.Error(), "query-value") {
+		t.Errorf("error %q repeats the Location query string", err)
+	}
+}
+
+func TestDoRefusesUnusualRedirect(t *testing.T) {
+	tests := []struct {
+		name     string
+		location string
+		body     string
+	}{
+		{"malformed path in Location", "https://example.test/%zz?token=query-value", ""},
+		{"malformed host in Location", "https://bad host/?token=query-value", ""},
+		{"malformed IPv6 address in Location", "https://[::1/?token=query-value", ""},
+		{"no Location", "", ""},
+		{"success envelope", "https://example.test/?token=query-value", `{"success":true}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int
+
+			client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+
+				if tt.location != "" {
+					w.Header().Set("Location", tt.location)
+				}
+
+				w.WriteHeader(http.StatusFound)
+				_, _ = w.Write([]byte(tt.body))
+			})
+
+			err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+
+			checkRedirectError(t, err, http.StatusFound)
+
+			if calls != 1 {
+				t.Errorf("calls = %d, want 1", calls)
+			}
+		})
 	}
 }
 
@@ -250,8 +300,8 @@ func TestNewClientLeavesInjectedClientUnchanged(t *testing.T) {
 
 	client := NewClient(ClientConfig{HTTPClient: injected})
 
-	if injected.CheckRedirect != nil {
-		t.Error("NewClient changed the caller's CheckRedirect")
+	if injected.Transport != nil {
+		t.Error("NewClient changed the caller's Transport")
 	}
 
 	if client.httpClient.Timeout != time.Minute {
