@@ -58,10 +58,6 @@ const (
 	// liveListEnv lists the checks of the whole run, for the DNS records they
 	// need.
 	liveListEnv = "MXROUTE_LIVE_CHECK_LIST"
-
-	// liveCheckSpam lifts the skip on the spam-write acceptance tests instead
-	// of selecting a check in this file.
-	liveCheckSpam = "spam"
 )
 
 // liveConfig is the environment a live check runs with. The three credentials
@@ -131,23 +127,11 @@ func liveCheckConfirmed(getenv func(string) string) (liveConfig, error) {
 	return cfg, nil
 }
 
-// spamWriteGate reports whether the spam-write acceptance tests stay skipped.
-// Selecting the spam check lifts the skip, under the same guards as the rest.
-func spamWriteGate(getenv func(string) string) (skip bool, err error) {
-	if getenv(liveCheckEnv) != liveCheckSpam {
-		return true, nil
-	}
-
-	_, err = liveCheckConfirmed(getenv)
-
-	return false, err
-}
-
 // TestLiveCheck is the entry point bin/live-checks runs. It is off unless
 // liveCheckEnv names a check.
 func TestLiveCheck(t *testing.T) {
 	mode := os.Getenv(liveCheckEnv)
-	if mode == "" || mode == liveCheckSpam {
+	if mode == "" {
 		t.Skipf("%s selects no check here; run bin/live-checks", liveCheckEnv)
 	}
 
@@ -167,8 +151,9 @@ func TestLiveCheck(t *testing.T) {
 }
 
 // runLiveCheck runs one mode. "guard" is offline; "absent" and "spam-finish"
-// bracket the spam check, whose resources Terraform creates, and "dns-setup"
-// and "dns-cleanup" bracket the whole run. Each mode ends a
+// bracket the spam check, whose resources Terraform creates, "absent" and
+// "acceptance-finish" the acceptance check, and "dns-setup" and "dns-cleanup"
+// the whole run. Each mode ends a
 // successful run with a line the script waits for, because a test binary that
 // runs no test succeeds too.
 func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseURL string) error {
@@ -210,6 +195,8 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 		}
 	case "spam-finish":
 		err = p.finishSpam()
+	case "acceptance-finish":
+		err = p.finishAcceptance(getenv(liveContainerEnv), getenv(liveCLIEnv), getenv(liveSuiteExitEnv))
 	case "limit":
 		err = p.run(ctx, p.checkLimit)
 	case "password":
@@ -1405,9 +1392,17 @@ type spamError struct {
 	text, status string
 }
 
-// parseSpamLog returns each test's result and the errors printed under it.
-func parseSpamLog(log string) (results map[string]string, failures map[string][]spamError) {
-	results, failures = map[string]string{}, map[string][]spamError{}
+// testLog is what one test left in the log. Its text is on one line, because
+// Terraform wraps its errors.
+type testLog struct {
+	result, text string
+	errors       []spamError
+}
+
+// parseSpamLog returns what each test left, and the name of the first test that
+// failed.
+func parseSpamLog(log string) (tests map[string]testLog, firstFailed string) {
+	tests = map[string]testLog{}
 
 	var pending strings.Builder
 
@@ -1421,24 +1416,41 @@ func parseSpamLog(log string) (results map[string]string, failures map[string][]
 
 		result, rest, _ := strings.Cut(rest, ": ")
 		name, _, _ := strings.Cut(rest, " ")
-		results[name] = result
 
-		// Terraform wraps its error text, so match on the unwrapped log.
-		text := strings.Join(strings.Fields(pending.String()), " ")
+		if result == "FAIL" && firstFailed == "" {
+			firstFailed = name
+		}
+
+		test := testLog{result: result, text: strings.Join(strings.Fields(pending.String()), " ")}
 		pending.Reset()
 
-		for _, block := range strings.Split(text, "Error: ")[1:] {
+		for _, block := range strings.Split(test.text, "Error: ")[1:] {
 			failure := spamError{text: block}
 
 			if match := httpStatusRE.FindStringSubmatch(block); match != nil {
 				failure.status = match[1]
 			}
 
-			failures[name] = append(failures[name], failure)
+			test.errors = append(test.errors, failure)
 		}
+
+		tests[name] = test
 	}
 
-	return results, failures
+	return tests, firstFailed
+}
+
+// noteForeignDomain keeps the cleanup away from a test domain that someone else
+// added. The domain was absent before the tests, so a conflict in the first one
+// that fails is over another's domain. After a failure it may be over the
+// tests' own: an add can take effect and still fail, and then Terraform does
+// not know the domain and leaves it.
+func (p *liveProbe) noteForeignDomain(firstFailed testLog) {
+	for _, failure := range firstFailed.errors {
+		if strings.HasPrefix(failure.text, domainAddError) && failure.status == "409" {
+			p.foreign[p.cfg.domain] = true
+		}
+	}
 }
 
 // finishSpam gives the verdict on the acceptance tests Terraform has just run
@@ -1459,21 +1471,19 @@ func (p *liveProbe) finishSpam() error {
 }
 
 func (p *liveProbe) spamVerdict(log string) error {
-	results, failures := parseSpamLog(log)
+	tests, firstFailed := parseSpamLog(log)
+
+	p.noteForeignDomain(tests[firstFailed])
 
 	var outcomes, unexplained []string
 
 	passed := 0
 
 	for _, test := range spamWriteTests {
-		outcome := cmp.Or(results[test.name], "DID NOT RUN")
+		outcome := cmp.Or(tests[test.name].result, "DID NOT RUN")
 		rejected := false
 
-		for _, failure := range failures[test.name] {
-			if strings.HasPrefix(failure.text, domainAddError) && failure.status == "409" {
-				p.foreign[p.cfg.domain] = true
-			}
-
+		for _, failure := range tests[test.name].errors {
 			isWrite := slices.ContainsFunc(test.writes, func(summary string) bool {
 				return strings.HasPrefix(failure.text, summary)
 			})

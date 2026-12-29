@@ -92,6 +92,7 @@ func TestLiveLines(t *testing.T) {
 	}{
 		{"- run: bin/live-checks all --confirm x", true, true},
 		{"entry: ./bin/live-checks", true, true},
+		{"- run: bin/live-checks --confirm x --cli tofu:1.12 acceptance", true, true},
 		{"MXROUTE_API_KEY: ${{ secrets.KEY }}", true, true},
 		{"  MXROUTE_LIVE_CHECK: limit", true, true},
 		{`TF_ACC: "1"`, false, true},

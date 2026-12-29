@@ -85,6 +85,7 @@ It compares text, so it cannot see:
 
 ```sh
 bin/live-checks <spam|limit|cooldown|password|all>    # with the credentials set
+bin/live-checks --cli <terraform|tofu>:<version> acceptance
 ```
 
 At a terminal, the script proposes a new random test domain and asks you to
@@ -122,6 +123,31 @@ or with the command in `LIVE_CHECKS_DNS_COMMAND`, which may have arguments.
 is missing or fails, the script names the records to create and adds nothing
 to the account.
 
+**Acceptance suite in a container.** `acceptance` runs the whole acceptance
+suite with a Terraform or OpenTofu release of your choice, and needs neither
+on the machine, only Docker:
+
+```sh
+bin/live-checks --cli tofu:1.12 acceptance         # the newest 1.12 patch
+bin/live-checks --cli terraform:1.11.4 acceptance
+```
+
+It has the same refusals, confirmation, DNS records and cleanup as the other
+checks, and `all` does not include it. The test framework starts the CLI on the
+machine the tests run on, and the CLI connects back to the provider inside the
+tests. So both go into the container: the CLI comes from its official image,
+and the suite is compiled first and mounted read-only as a single file. The
+repository is not mounted. The credentials are passed by name, so their values
+are in no command line, but whoever may use Docker on the machine can read them
+from the container while it exists.
+
+The verdict is `PASSES`, `FAILS`, or `INCONCLUSIVE`, and lists the tests that
+were skipped. Only those that need a reseller account or an unverified domain
+may be; any other skip is `INCONCLUSIVE`, and so is a suite whose exit status
+does not fit its results. Below 1.11 it is `REFUSED AS EXPECTED` when the tests
+that send a mailbox password are refused for want of write-only attributes and
+nothing else fails. Only `PASSES` and `REFUSED AS EXPECTED` exit with 0.
+
 Known limits:
 
 - **A late add can be missed.** After an add that got no clear answer, cleanup
@@ -129,12 +155,16 @@ Known limits:
   stays on the account.
 - **Someone else's domain can be removed.** Cleanup removes everything at or
   under the test domain. A name that another run adds there is spared only if
-  the check's own attempt to add it got a `409`.
+  the check's own attempt to add it got a `409`. In the `spam` and `acceptance`
+  checks that attempt must also be in the first test that fails: after a
+  failure, the domain may be one the tests added themselves.
 - **The short server name** (the first label of `MXROUTE_SERVER`) is masked
   only where it stands as a separate word. `--help` lists what else the
   masking does not cover.
 - **A key can be missed.** One pressed in the instant the spam cleanup starts
-  is ignored; if the next check starts, press it again.
+  is ignored; if the next check starts, press it again. So can one pressed
+  while the container of the `acceptance` check starts; if the suite goes on,
+  press it again.
 - **A reused name can fail.** The zone has a wildcard record. A name that is
   looked up while it has no TXT record gets the wildcard's answer, and
   resolvers may keep that for a day. The script cannot see what a resolver has
@@ -152,18 +182,23 @@ Known limits:
   shows whether the maintainer asked for the run.
 - **A killed run cleans up nothing.** Never put a time limit on one. After
   `SIGKILL`, use the saved record: it holds the IDs of the DNS records and the
-  test domain.
+  test domain. It also names the container of the acceptance check, which goes
+  on running: remove that first, with `docker rm -f`.
+- **The container is tested with a stub.** The unit tests replace `docker`, so
+  only a run by hand shows whether the image builds and the suite starts in it.
 - **The script's tests can skip unnoticed.** Those that run the script skip
   on a Linux host with no `/dev/ptmx`, and `go test` reports that only with
   `-v`.
 
 The `spam` check needs the real Terraform binary from *A real Terraform
 binary* in [CONVENTIONS.md](CONVENTIONS.md), and finds it there by default. It
-also takes an OpenTofu binary through `TF_ACC_TERRAFORM_PATH`.
+also takes an OpenTofu binary through `TF_ACC_TERRAFORM_PATH`. For the
+acceptance suite that binary is optional: the `acceptance` check brings its own.
 
 The checks are Go test code in `internal/provider/live_checks_test.go`, with
-the DNS handling in `live_dns_test.go` beside it, so they share the acceptance
+the DNS handling in `live_dns_test.go` and the verdict on the acceptance suite
+in `live_acceptance_test.go` beside it, so they share the acceptance
 suite's domain guard and never ship in the provider. A plain `go test ./...`
 skips them, and so does the `TF_ACC=1` run in CI; the `live_checks_*_test.go`
-files beside them test them, and the script, against a fake API and a fake DNS
-command.
+and `live_acceptance_*_test.go` files beside them test them, and the script,
+against a fake API, a fake DNS command and a fake `docker`.
