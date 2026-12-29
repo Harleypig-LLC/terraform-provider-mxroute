@@ -8,11 +8,11 @@ description: |-
 
 # mxroute Provider
 
-A [Terraform](https://www.terraform.io) provider for
-[MXroute](https://mxroute.com) email hosting. It manages an MXroute account
-through the MXroute REST API (`api.mxroute.com`), turning mailboxes, forwarders,
-spam policy, and reseller accounts into declarative, version-controlled
-configuration.
+A [Terraform](https://www.terraform.io) and [OpenTofu](https://opentofu.org)
+provider for [MXroute](https://mxroute.com) email hosting. It manages an
+MXroute account through the MXroute REST API (`api.mxroute.com`), turning
+mailboxes, forwarders, spam policy, and reseller accounts into declarative,
+version-controlled configuration.
 
 It covers the account end to end:
 
@@ -20,7 +20,7 @@ It covers the account end to end:
   ownership-verification key exposed as data sources (`mxroute_dns`,
   `mxroute_verification_key`).
 - **Mailboxes** — email accounts (`mxroute_email_account`) with write-only
-  passwords, storage quota, and daily send limits.
+  passwords and a storage quota. The daily send limit is reported, not set.
 - **Routing** — forwarders/aliases (`mxroute_forwarder`), domain pointers
   (`mxroute_pointer`), and the per-domain catch-all policy
   (`mxroute_catch_all` — deliver, reject, or discard unmatched mail).
@@ -37,12 +37,14 @@ Read-only **data sources** mirror each area — singular lookups
 
 ## Requirements
 
-- **Terraform >= 1.11.** The `mxroute_email_account` and `mxroute_reseller_user`
-  resources use [write-only arguments][wo], which Terraform added in 1.11. The
-  provider has no other version-gated features, so 1.11 is the baseline for the
-  whole provider.
+- **Terraform >= 1.11 or OpenTofu >= 1.11.** The `mxroute_email_account` and
+  `mxroute_reseller_user` resources use write-only arguments, which
+  [Terraform][wo] and [OpenTofu][tofu-wo] each added in 1.11. The provider has
+  no other version-gated features, so 1.11 is the baseline for the whole
+  provider.
 
 [wo]: https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments
+[tofu-wo]: https://opentofu.org/docs/language/ephemerality/write-only-attributes/
 
 ## Authentication
 
@@ -68,7 +70,7 @@ underlying endpoints.
 ```terraform
 terraform {
   # Write-only arguments (mxroute_email_account, mxroute_reseller_user)
-  # require Terraform 1.11 or later.
+  # require Terraform 1.11 or later, or OpenTofu 1.11 or later.
   required_version = ">= 1.11"
 }
 

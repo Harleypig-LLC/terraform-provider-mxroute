@@ -1,7 +1,8 @@
 # Releasing
 
 How a signed release of `terraform-provider-mxroute` is cut and published to
-the [Terraform Registry][registry]. The pipeline (`.goreleaser.yml` +
+the [Terraform Registry][registry] and the [OpenTofu Registry][tofu-registry].
+One release serves both. The pipeline (`.goreleaser.yml` +
 `.github/workflows/release.yml`) is already wired; this documents the one-time
 setup and the per-release steps.
 
@@ -9,7 +10,8 @@ setup and the per-release steps.
 
 ### 1. GPG signing key
 
-The Registry requires releases to be GPG-signed. Generate a key once:
+Releases are GPG-signed: the Terraform Registry requires it, and the OpenTofu
+Registry takes the same public key. Generate a key once:
 
 ```sh
 gpg --quick-generate-key "Alan Young <you@harleypig.com>" rsa4096 sign 0
@@ -32,6 +34,16 @@ gh secret set PASSPHRASE --repo harleypig/terraform-provider-mxroute
 - **Publish → Provider →** add `harleypig/terraform-provider-mxroute`.
 - Add the GPG **public** key: `gpg --armor --export <KEYID>`.
 
+### 4. Register on the OpenTofu Registry
+
+The OpenTofu Registry takes submissions as GitHub issues on
+[opentofu/registry][tofu-submit]. Its README links the forms and asks that
+they be filled in on the website, not through the `gh` CLI or the API.
+
+- Submit the provider with the *Submit new Provider* form.
+- Submit the same GPG **public** key with the *Submit new Provider Signing
+  Key* form.
+
 ## Cutting a release
 
 Releases are **semver with the MAJOR aligned to the MXroute API's major** —
@@ -51,8 +63,9 @@ short:
 - **Note the targeted API version** in the release — a `Compatibility: targets
   MXroute API 1.x` line.
 
-**Do not tag before there is releasable code** — a published Registry version
-cannot be unpublished.
+**Do not tag before there is releasable code** — a version published to the
+Terraform Registry cannot be unpublished, and the OpenTofu Registry [removes
+one only in exceptional cases][tofu-policy].
 
 1. Merge the work to `master`; ensure CI is green.
 2. Cut an **annotated** tag at the merge commit and push it (use the
@@ -64,8 +77,11 @@ cannot be unpublished.
    ```
 
 3. The `release` workflow builds all platforms, signs the `SHA256SUMS` with
-   your key, and publishes the GitHub release. The Registry ingests the new
-   version automatically.
+   your key, and publishes the GitHub release. No separate step publishes to
+   either registry: the Terraform Registry ingests the new version from the
+   release, and the OpenTofu Registry finds it with a scheduled job that looks
+   for new releases.
+4. Check that both registries list the new version.
 
 ## Artifacts (per `vX.Y.Z` tag)
 
@@ -77,3 +93,6 @@ GoReleaser produces:
 - `terraform-provider-mxroute_<ver>_SHA256SUMS.sig` (GPG detached signature)
 
 [registry]: https://registry.terraform.io
+[tofu-policy]: https://github.com/opentofu/registry/blob/main/POLICY.md#version-immutability
+[tofu-registry]: https://search.opentofu.org
+[tofu-submit]: https://github.com/opentofu/registry#adding-providers-modules-or-gpg-keys-to-the-opentofu-registry

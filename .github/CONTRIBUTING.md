@@ -12,6 +12,9 @@ document covers the local workflow; please also read the
   `mxroute_email_account` and `mxroute_reseller_user` resources use write-only
   arguments, added in Terraform 1.11). Terraform is also required to generate
   docs; an older CLI silently drops the write-only annotations.
+- **OpenTofu ≥ 1.11** (optional) — to try a change under OpenTofu, which added
+  write-only arguments in the same version. It does not replace Terraform for
+  generating docs.
 
 ## Build
 
@@ -50,9 +53,15 @@ account, and are gated by `PreCheck` (they skip without
 validation tests run credential-free. Live acceptance is intentionally **not**
 run in CI.
 
+To run the acceptance tests under OpenTofu, set `TF_ACC_TERRAFORM_PATH` to the
+full path of the `tofu` binary and `TF_ACC_PROVIDER_HOST` to
+`registry.opentofu.org`. Without the second, every test fails at init. CI runs
+the credential-free tests under both tools.
+
 ## Documentation
 
-The Registry docs under `docs/` are generated — never edit them by hand:
+The docs under `docs/`, which the Terraform and OpenTofu registries both
+show, are generated — never edit them by hand:
 
 ```sh
 make generate   # tfplugindocs; needs Terraform >= 1.11 on PATH

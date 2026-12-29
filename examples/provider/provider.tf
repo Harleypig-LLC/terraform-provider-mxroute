@@ -1,6 +1,6 @@
 terraform {
   # Write-only arguments (mxroute_email_account, mxroute_reseller_user)
-  # require Terraform 1.11 or later.
+  # require Terraform 1.11 or later, or OpenTofu 1.11 or later.
   required_version = ">= 1.11"
 }
 

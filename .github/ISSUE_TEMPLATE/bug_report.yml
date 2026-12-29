@@ -27,9 +27,9 @@ body:
   - type: input
     id: terraform_version
     attributes:
-      label: Terraform version
-      description: Output of `terraform version`.
-      placeholder: "1.14.0"
+      label: Terraform or OpenTofu version
+      description: Output of `terraform version` or `tofu version`.
+      placeholder: "Terraform 1.14.0"
     validations:
       required: true
   - type: dropdown
