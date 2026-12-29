@@ -231,10 +231,10 @@ func pathSeg(s string) string {
 // Do executes an authenticated request against path (for example
 // "/domains" or "/domains/example.com/email-accounts"). When body is
 // non-nil it is JSON-encoded as the request body; when out is non-nil the
-// envelope's data field is unmarshaled into it. A success:false envelope,
-// a 4xx or 5xx status with an empty body, or any 429 without an envelope is
-// returned as an *APIError; transport and decoding problems are returned as
-// wrapped errors. A redirect (3xx) is never followed and is always an error.
+// envelope's data field is unmarshaled into it. A success:false envelope, or
+// any 4xx or 5xx status whatever its body, is returned as an *APIError;
+// transport and decoding problems are returned as wrapped errors. A redirect
+// (3xx) is never followed and is always an error.
 //
 // A RATE_LIMITED (429) response is retried up to maxRateLimitRetries times,
 // waiting the interval the response advertises (Retry-After /
@@ -383,15 +383,15 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 	var env envelope
 
 	if err := json.Unmarshal(raw, &env); err != nil {
-		// A proxy in front of the API can rate limit with a page of its own.
-		if resp.StatusCode == http.StatusTooManyRequests {
+		// A proxy in front of the API can answer with a page of its own.
+		if resp.StatusCode >= http.StatusBadRequest {
 			return newAPIError(resp, isDomainChange(method, path), nil)
 		}
 
 		return fmt.Errorf("decoding response envelope (%s %s, HTTP %d): %w", method, path, resp.StatusCode, err)
 	}
 
-	if !env.Success {
+	if !env.Success || resp.StatusCode >= http.StatusBadRequest {
 		return newAPIError(resp, isDomainChange(method, path), env.Error)
 	}
 
@@ -428,6 +428,11 @@ func newAPIError(resp *http.Response, domainChange bool, envErr *envelopeError) 
 		if envErr.Message != "" {
 			apiErr.Message = envErr.Message
 		}
+	}
+
+	// Statuses such as 520, which some proxies send, have no standard text.
+	if apiErr.Message == "" {
+		apiErr.Message = "no further details in the response"
 	}
 
 	if apiErr.Code == errCodeRateLimited {
