@@ -84,6 +84,21 @@ and saves the same text to a file it names. Credentials and the account's
 other domains are masked in the record, so it can be pasted into the issue
 after a read-through.
 
+Known limits:
+
+- **A late add can be missed.** After an add that got no clear answer, cleanup
+  watches the account for 30 seconds. A domain that appears later than that
+  stays on the account.
+- **Someone else's domain can be removed.** Cleanup removes everything at or
+  under the test domain. A name that another run adds there is spared only if
+  the check's own attempt to add it got a `409`.
+- **The short server name** (the first label of `MXROUTE_SERVER`) is masked
+  only where it stands as a separate word. `--help` lists what else the
+  masking does not cover.
+- **The script's tests can skip unnoticed.** Those that need a terminal skip
+  on a Linux host with no `/dev/ptmx`, and `go test` reports that only with
+  `-v`.
+
 The `spam` check needs the real Terraform binary from *A real Terraform
 binary* in [CONVENTIONS.md](CONVENTIONS.md), and finds it there by default. It
 also takes an OpenTofu binary through `TF_ACC_TERRAFORM_PATH`.
