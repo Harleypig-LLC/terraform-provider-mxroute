@@ -1,7 +1,7 @@
 # Examples
 
 This directory holds examples used mostly for documentation, but they can also
-be run/tested manually via the Terraform CLI.
+be run/tested manually via the Terraform or OpenTofu CLI.
 
 The `tfplugindocs` generation tool looks for files in the locations below by
 default; all other `*.tf` files are ignored by the docs tool (useful for

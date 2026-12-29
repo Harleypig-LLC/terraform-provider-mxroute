@@ -14,9 +14,9 @@ Accounts][mx-accounts], [Email Forwarders][mx-forwarders], and [Expert Spam
 Filtering][mx-esf] guides, as Terraform.
 
 New to the provider? Start with the [Quick Start](quick-start.md) — it
-configures the provider (installed from the Terraform Registry) and stands up
-a first domain. The examples below assume that provider configuration and a
-managed domain (`mxroute_domain.primary`).
+configures the provider (installed from the Terraform or OpenTofu registry)
+and stands up a first domain. The examples below assume that provider
+configuration and a managed domain (`mxroute_domain.primary`).
 
 As always, this provider manages the **MXroute account side** through the API;
 DNS records (MX / SPF / DKIM / DMARC) are set at your DNS provider — see the
@@ -31,8 +31,11 @@ storage quota ([MXroute: Email Accounts][mx-accounts]). The
 
 The **password is write-only**: Terraform never records it in state, so it
 must come from a sensitive variable, never a literal. `quota` is the storage
-limit in MB (omit for unlimited); the optional `limit` caps daily sending. To
-rotate the password, set the new value and bump `password_wo_version`.
+limit in MB: `0` means unlimited, and if you omit it the mailbox gets the
+MXroute API's default of 1024 MB. The provider also reports `limit`, the
+mailbox's daily sending limit; it is read-only, so leave it out of your
+configuration. To rotate the password, set the new value and bump
+`password_wo_version`.
 
 ```hcl
 variable "alice_password" {
@@ -47,7 +50,7 @@ resource "mxroute_email_account" "alice" {
   password_wo         = var.alice_password
   password_wo_version = 1
 
-  quota = 5120 # MB; omit for unlimited
+  quota = 5120 # MB; 0 for unlimited, omit for the 1024 default
 }
 ```
 
