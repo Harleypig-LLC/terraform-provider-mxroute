@@ -195,7 +195,8 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 
 	p := newLiveProbe(cfg, baseURL, out)
 	p.dir = getenv(liveDirEnv)
-	p.dns.command = execDNSCommand(getenv(liveDNSCommandEnv))
+	p.dns.command = execDNSCommand(getenv(liveDNSCommandEnv), dnsCommandTimeout, dnsCommandGrace)
+	p.mask.addLabel(labelInUse(p.dir))
 
 	switch mode {
 	case "dns-setup":
@@ -232,6 +233,7 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 const (
 	maskSecret = "[redacted]"
 	maskDomain = "[other domain]"
+	maskLabel  = "[verification name]"
 
 	// testDomainMark stands in for the test domain while text is masked. A
 	// username that is part of the domain would otherwise be masked there,
@@ -244,7 +246,14 @@ type masker struct {
 	testDomain *regexp.Regexp
 	domain     string
 	entries    []maskEntry
+
+	// labels match the verification name, which only applyByHand shows.
+	labels []*regexp.Regexp
 }
+
+// verificationNameRE matches the form the API spec gives the name, so that it
+// is masked even where nothing has read it.
+var verificationNameRE = regexp.MustCompile(`(?i)_da-verify-[a-z0-9_-]+`)
 
 type maskEntry struct {
 	value, label string
@@ -252,7 +261,7 @@ type maskEntry struct {
 }
 
 func newMasker(cfg liveConfig) *masker {
-	m := &masker{domain: cfg.domain, testDomain: regexp.MustCompile("(?i)" + regexp.QuoteMeta(cfg.domain))}
+	m := &masker{domain: cfg.domain, testDomain: regexp.MustCompile("(?i)" + regexp.QuoteMeta(cfg.domain)), labels: []*regexp.Regexp{verificationNameRE}}
 
 	m.addSecret(cfg.server)
 	m.addSecret(cfg.username)
@@ -359,7 +368,23 @@ func base64Forms(secret string) []string {
 	return forms
 }
 
+// addLabel masks the verification name, whatever its form.
+func (m *masker) addLabel(label string) {
+	if label != "" {
+		m.labels = append(m.labels, regexp.MustCompile("(?i)"+regexp.QuoteMeta(label)))
+	}
+}
+
 func (m *masker) apply(text string) string {
+	for _, label := range m.labels {
+		text = label.ReplaceAllLiteralString(text, maskLabel)
+	}
+
+	return m.applyByHand(text)
+}
+
+// applyByHand masks everything but the verification name.
+func (m *masker) applyByHand(text string) string {
 	text = m.markTestDomain(text)
 
 	for _, entry := range m.entries {
@@ -382,6 +407,11 @@ const liveNamesFile = "names"
 func runLiveFilter(getenv func(string) string, in io.Reader, out io.Writer) error {
 	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 
+	return runLiveFilterLines(getenv, in, out)
+}
+
+// runLiveFilterLines is runLiveFilter without its effect on the process.
+func runLiveFilterLines(getenv func(string) string, in io.Reader, out io.Writer) error {
 	m := newMasker(liveConfig{
 		domain:   getenv("MXROUTE_TEST_DOMAIN"),
 		server:   getenv("MXROUTE_SERVER"),
@@ -398,6 +428,8 @@ func runLiveFilter(getenv func(string) string, in io.Reader, out io.Writer) erro
 	for name := range strings.Lines(string(names)) {
 		m.add(strings.TrimSuffix(name, "\n"), maskDomain)
 	}
+
+	m.addLabel(labelInUse(getenv(liveDirEnv)))
 
 	outputs := []io.Writer{out}
 
@@ -422,7 +454,12 @@ func runLiveFilter(getenv func(string) string, in io.Reader, out io.Writer) erro
 		line, readErr := lines.ReadString('\n')
 
 		if line != "" {
-			line = m.apply(strings.TrimSuffix(line, "\n")) + "\n"
+			mask := m.apply
+			if strings.HasPrefix(line, byHandPrefix) {
+				mask = m.applyByHand
+			}
+
+			line = mask(strings.TrimSuffix(line, "\n")) + "\n"
 
 			outputs = slices.DeleteFunc(outputs, func(w io.Writer) bool {
 				_, err := io.WriteString(w, line)
@@ -481,6 +518,10 @@ func newLiveProbe(cfg liveConfig, baseURL string, out io.Writer) *liveProbe {
 		foreign: map[string]bool{},
 		dns:     liveDNS{nameservers: liveNameservers, txt: liveTXT},
 		httpClient: &http.Client{
+			// Not the shared default, whose idle connections the tests' servers
+			// close as they end, breaking requests of other tests.
+			Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true},
+
 			// Go re-sends custom headers, X-API-Key included, to whatever
 			// host a redirect names.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

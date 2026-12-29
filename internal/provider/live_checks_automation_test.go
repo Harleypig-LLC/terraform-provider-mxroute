@@ -10,8 +10,9 @@ import (
 )
 
 // The live checks and the live acceptance suite are started by a person. This
-// file keeps them out of what starts by itself: the GitHub workflows and the
-// pre-commit hooks.
+// file keeps them out of what starts by itself: the GitHub workflows, the
+// pre-commit hooks, and the make and release steps the workflows run. It reads
+// text, so .claude/TESTS.md lists what it cannot see.
 
 var (
 	// Whatever runs in CI may set TF_ACC: without credentials it reaches no
@@ -46,6 +47,8 @@ func TestNothingAutomaticRunsLive(t *testing.T) {
 	for pattern, re := range map[string]*regexp.Regexp{
 		"../../.github/workflows/*":      workflowLiveRE,
 		"../../.github/actions/*/*":      workflowLiveRE,
+		"../../GNUmakefile":              workflowLiveRE,
+		"../../.goreleaser.y*ml":         workflowLiveRE,
 		"../../.pre-commit-config*.yaml": hookLiveRE,
 	} {
 		matches, err := filepath.Glob(pattern)
@@ -61,6 +64,7 @@ func TestNothingAutomaticRunsLive(t *testing.T) {
 	// Without these the test would read nothing and pass.
 	for _, file := range []string{
 		"../../.github/workflows/test.yml", "../../.pre-commit-config.yaml", "../../.pre-commit-config-fix.yaml",
+		"../../GNUmakefile", "../../.goreleaser.yml",
 	} {
 		if files[file] == nil {
 			t.Errorf("%s was not found", file)

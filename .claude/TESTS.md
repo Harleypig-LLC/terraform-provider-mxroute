@@ -70,8 +70,18 @@ never automatic**: the maintainer runs it, or asks for a run in a session. An
 agent never starts one on its own, and nothing in CI, pre-commit or a git hook
 may call it. The script refuses to start when `CI`, `GITHUB_ACTIONS`,
 `PRE_COMMIT` or `GIT_EXEC_PATH` is set (git sets the last one for hooks and
-aliases), and a unit test fails if a workflow or a pre-commit config names the
-script, an `MXROUTE_` variable or, in a pre-commit config, `TF_ACC`.
+aliases).
+
+A unit test, `TestNothingAutomaticRunsLive`, backs that up. It reads the
+workflows and composite actions, `GNUmakefile`, `.goreleaser.yml` and both
+pre-commit configs, and fails if a line that is not a comment names the script
+or an `MXROUTE_` variable, or, in a pre-commit config, `TF_ACC` or `testacc`.
+It compares text, so it cannot see:
+
+- another script that calls this one,
+- a name split by a backslash or written as a glob,
+- a reusable workflow that is given the repository's secrets,
+- cron, a timer, or anything else outside the repository.
 
 ```sh
 bin/live-checks <spam|limit|cooldown|password|all>    # with the credentials set
@@ -92,18 +102,21 @@ MXROUTE_TEST_DOMAIN=e2e-<run>.harleydev.com \
 ```
 
 With `MXROUTE_TEST_DOMAIN` unset, `--confirm` refuses and prints a new name to
-use for both. Give such a run no time limit: a killed script cannot clean up.
+use for both.
 
 `bin/live-checks --help` documents each check, the environment and the exit
 codes. A run removes what it created. It prints a record in which each check
 ends with a `VERDICT` line, and saves the same text to a file it names.
 Credentials and the account's other domains are masked in the record, so it
-can be pasted into the issue after a read-through.
+can be pasted into the issue after a read-through. Take out any line that
+starts with `by hand:` first: it shows the account's verification name, which
+is masked everywhere else.
 
 **DNS.** MXroute adds a domain only if its ownership TXT record is in DNS. The
 script creates one for each name the checks will add, waits until every
 nameserver of the zone serves them, and removes them after the last check. It
-removes only records it created, by their IDs. It does this with `linode-cli`,
+removes a record only if it was not there before the run, and its ID, type,
+name and value are all what the run created. It does this with `linode-cli`,
 or with the command in `LIVE_CHECKS_DNS_COMMAND`, which may have arguments.
 `--no-dns` leaves DNS alone, for records that already exist. If the DNS command
 is missing or fails, the script names the records to create and adds nothing
@@ -129,9 +142,17 @@ Known limits:
 - **A nameserver is asked in one place.** Each may run in many locations, and
   the script sees the one nearest to it. MXroute may reach another that does
   not have the record yet.
-- **A record with an unknown ID stays.** If the DNS command creates a record
-  but does not say so, the script reports the name under `DNS CLEANUP NOT
-  CONFIRMED` and leaves the removal to you.
+- **A record that is not provably the run's own stays.** If the DNS command
+  creates a record but does not give its ID, or the record under that ID has
+  changed, the script says `DNS CLEANUP NOT CONFIRMED`, names the record, and
+  leaves it to you.
+- **A record can appear after the cleanup.** After a create that got no clear
+  answer, the cleanup waits 30 seconds before it looks. A later one stays.
+- **`--confirm` does not prove consent.** It catches a wrong name. Nothing
+  shows whether the maintainer asked for the run.
+- **A killed run cleans up nothing.** Never put a time limit on one. After
+  `SIGKILL`, use the saved record: it holds the IDs of the DNS records and the
+  test domain.
 - **The script's tests can skip unnoticed.** Those that run the script skip
   on a Linux host with no `/dev/ptmx`, and `go test` reports that only with
   `-v`.

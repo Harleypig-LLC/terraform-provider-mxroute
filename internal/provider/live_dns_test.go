@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -34,6 +35,10 @@ const (
 	verificationKeyPath = "/verification-key"
 
 	dnsCommandTimeout = time.Minute
+	dnsCommandGrace   = 5 * time.Second
+
+	// A listing of a zone with thousands of records stays far below this.
+	dnsOutputLimit = 16 << 20
 
 	// The first question waits for longer than the zone usually needs. A
 	// server asked too early may keep the wildcard's answer.
@@ -88,14 +93,37 @@ func lookupTXT(ctx context.Context, nameserver, name string) ([]string, error) {
 	return resolver.LookupTXT(ctx, name+".")
 }
 
-// execDNSCommand returns the function that runs the DNS command. Its errors
-// name neither the command nor its output: a record is made to be published,
-// and the output may hold the token of the DNS account.
-func execDNSCommand(command string) func(ctx context.Context, args ...string) ([]byte, error) {
+// cappedOutput keeps at most limit bytes, and calls stop on the first one more.
+// It has no other method: a ReadFrom, such as an embedded bytes.Buffer brings,
+// is what io.Copy would use instead of Write, past the limit.
+type cappedOutput struct {
+	kept  []byte
+	limit int
+	over  bool
+	stop  func()
+}
+
+func (o *cappedOutput) Write(data []byte) (int, error) {
+	if len(o.kept)+len(data) > o.limit {
+		o.over = true
+		o.stop()
+
+		return 0, errors.New("too much output")
+	}
+
+	o.kept = append(o.kept, data...)
+
+	return len(data), nil
+}
+
+// execDNSCommand returns the function that runs the DNS command, for at most
+// limit. Its errors name neither the command nor its output: a record is made
+// to be published, and the output may hold the token of the DNS account.
+func execDNSCommand(command string, limit, grace time.Duration) func(ctx context.Context, args ...string) ([]byte, error) {
 	words := strings.Fields(cmp.Or(strings.TrimSpace(command), defaultDNSCommand))
 
 	return func(ctx context.Context, args ...string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(ctx, dnsCommandTimeout)
+		ctx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 
 		// #nosec G204 G702 -- the maintainer names the command; no shell reads it.
@@ -105,30 +133,41 @@ func execDNSCommand(command string) func(ctx context.Context, args ...string) ([
 			return strings.HasPrefix(entry, "MXROUTE_")
 		})
 
+		out := &cappedOutput{limit: dnsOutputLimit, stop: cancel}
+		cmd.Stdout = out
+
 		// A child that keeps the output open must not hold up the run.
-		cmd.WaitDelay = 5 * time.Second
+		cmd.WaitDelay = grace
 
 		detach(cmd)
 
-		out, err := cmd.Output()
+		err := cmd.Run()
+
+		if errors.Is(err, exec.ErrWaitDelay) {
+			// That child could still create a record after the cleanup.
+			_ = cmd.Cancel()
+		}
 
 		var exited *exec.ExitError
 
 		switch {
 		case err == nil:
-			return out, nil
+			return out.kept, nil
 
 		case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
 			return nil, fmt.Errorf("the command was not found; install %s, or set %s", defaultDNSCommand, liveDNSCommandEnv)
 
+		case out.over:
+			return nil, fmt.Errorf("it answered with more than %d bytes", dnsOutputLimit)
+
 		case ctx.Err() != nil:
-			return nil, fmt.Errorf("no answer within %s", dnsCommandTimeout)
+			return nil, fmt.Errorf("no answer within %s", limit)
 
 		case errors.As(err, &exited):
 			return nil, fmt.Errorf("%s; run it by hand to see why, its output is not shown here", exited.ProcessState)
 
 		default:
-			return nil, errors.New("the command could not be run")
+			return nil, errors.New("the command could not be run to its end")
 		}
 	}
 }
@@ -155,9 +194,21 @@ type dnsZone struct {
 	Domain string `json:"domain"`
 }
 
-// relative returns a name as the DNS host lists it in the zone.
+// relative returns a name as the DNS host takes it for the zone.
 func (z dnsZone) relative(name string) string {
 	return strings.TrimSuffix(name, "."+z.Domain)
+}
+
+// lists reports whether a listing has a record called name. A DNS command may
+// list names in full instead of relative to the zone.
+func (z dnsZone) lists(listed []listedRecord, name string) bool {
+	return slices.ContainsFunc(listed, func(l listedRecord) bool { return z.isNamed(l, name) })
+}
+
+func (z dnsZone) isNamed(l listedRecord, name string) bool {
+	listed := strings.TrimSuffix(*l.Name, ".")
+
+	return strings.EqualFold(listed, name) || strings.EqualFold(listed, z.relative(name))
 }
 
 // checkedNames returns the names the listed checks add to the account.
@@ -181,11 +232,11 @@ func (p *liveProbe) setupDNS(ctx context.Context, names []string) error {
 	}
 
 	if err := p.createRecords(ctx, run); err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !errors.Is(err, errRecordExists) {
 			p.printf("To add the records by hand, create these, then run again with --no-dns:")
 
 			for _, record := range run.Records {
-				p.printf("  %s TXT %q", record.name(), record.Value)
+				p.printByHand("add %s TXT %q", record.name(), record.Value)
 			}
 		}
 
@@ -226,7 +277,30 @@ func (p *liveProbe) verificationRecord(ctx context.Context) (label, value string
 		return "", "", errors.New("reading the verification key: the response holds no usable TXT record")
 	}
 
+	p.mask.addLabel(key.Record.Name)
+
 	return key.Record.Name, key.Record.Value, nil
+}
+
+// byHandPrefix starts the only lines that show the verification name: those
+// about a record the reader has to add or check.
+const byHandPrefix = "by hand: "
+
+func (p *liveProbe) printByHand(format string, args ...any) {
+	_, _ = io.WriteString(p.out, p.mask.applyByHand(byHandPrefix+fmt.Sprintf(format, args...))+"\n")
+}
+
+// labelInUse returns the start of the ownership records' names if this run has
+// created any, and "" otherwise.
+func labelInUse(dir string) string {
+	var run runRecords
+
+	content, err := os.ReadFile(filepath.Join(dir, liveRecordsFile)) // #nosec G304 G703 -- the script's own work directory
+	if err != nil || json.Unmarshal(content, &run) != nil || len(run.Records) == 0 {
+		return ""
+	}
+
+	return run.Records[0].Label
 }
 
 // dnsCall runs one DNS command and decodes its answer into out, unless out is
@@ -278,8 +352,10 @@ func (p *liveProbe) findZone(ctx context.Context) (dnsZone, error) {
 }
 
 type listedRecord struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID     int64   `json:"id"`
+	Type   string  `json:"type"`
+	Name   *string `json:"name"` // empty for the zone itself, nil if left out
+	Target string  `json:"target"`
 }
 
 func (p *liveProbe) listRecords(ctx context.Context, zone dnsZone) ([]listedRecord, error) {
@@ -291,13 +367,18 @@ func (p *liveProbe) listRecords(ctx context.Context, zone dnsZone) ([]listedReco
 	}
 
 	// A zone that holds a run's records, or a wildcard, is never empty, and
-	// other JSON than a list of records decodes without an ID.
-	if len(listed) == 0 || slices.ContainsFunc(listed, func(r listedRecord) bool { return r.ID <= 0 }) {
+	// other JSON than a list of records decodes without these fields.
+	if len(listed) == 0 || slices.ContainsFunc(listed, func(r listedRecord) bool {
+		return r.ID <= 0 || r.Type == "" || r.Name == nil
+	}) {
 		return nil, errors.New("the DNS command listed no usable records")
 	}
 
 	return listed, nil
 }
+
+var errRecordExists = errors.New("already has an ownership record, which this run did not create; use a new test domain, " +
+	"or --no-dns if the record is right")
 
 func (p *liveProbe) createRecords(ctx context.Context, run *runRecords) error {
 	zone, err := p.findZone(ctx)
@@ -311,8 +392,8 @@ func (p *liveProbe) createRecords(ctx context.Context, run *runRecords) error {
 	}
 
 	for _, record := range run.Records {
-		if hasRecordNamed(listed, zone.relative(record.name())) {
-			return fmt.Errorf("%s already has an ownership record, which this run did not create; use a new test domain, or --no-dns", record.Domain)
+		if zone.lists(listed, record.name()) {
+			return fmt.Errorf("%s %w", record.Domain, errRecordExists)
 		}
 	}
 
@@ -331,7 +412,7 @@ func (p *liveProbe) createRecords(ctx context.Context, run *runRecords) error {
 			return err
 		}
 
-		if err := p.createRecord(ctx, zone, record); err != nil {
+		if err := p.createRecord(ctx, zone, listed, record); err != nil {
 			return err
 		}
 
@@ -345,7 +426,9 @@ func (p *liveProbe) createRecords(ctx context.Context, run *runRecords) error {
 	return nil
 }
 
-func (p *liveProbe) createRecord(ctx context.Context, zone dnsZone, record *ownershipRecord) error {
+// createRecord creates one record. An ID that was in the zone before is not
+// taken for the new record's.
+func (p *liveProbe) createRecord(ctx context.Context, zone dnsZone, before []listedRecord, record *ownershipRecord) error {
 	var answer []listedRecord
 
 	err := p.dnsCall(ctx, &answer, "domains", "records-create", strconv.FormatInt(zone.ID, 10),
@@ -354,8 +437,9 @@ func (p *liveProbe) createRecord(ctx context.Context, zone dnsZone, record *owne
 		return err
 	}
 
-	if len(answer) != 1 || answer[0].ID <= 0 {
-		return fmt.Errorf("the DNS command gave no ID for the record it created for %s", record.Domain)
+	if len(answer) != 1 || answer[0].ID <= 0 ||
+		slices.ContainsFunc(before, func(l listedRecord) bool { return l.ID == answer[0].ID }) {
+		return fmt.Errorf("the DNS command gave no usable ID for the record it created for %s", record.Domain)
 	}
 
 	record.ID = answer[0].ID
@@ -363,10 +447,6 @@ func (p *liveProbe) createRecord(ctx context.Context, zone dnsZone, record *owne
 	p.printf("dns: created TXT record %d, the ownership record of %s", record.ID, record.Domain)
 
 	return nil
-}
-
-func hasRecordNamed(listed []listedRecord, name string) bool {
-	return slices.ContainsFunc(listed, func(r listedRecord) bool { return strings.EqualFold(r.Name, name) })
 }
 
 func (p *liveProbe) saveRecords(run *runRecords) error {
@@ -411,7 +491,7 @@ func (p *liveProbe) awaitRecords(ctx context.Context, run *runRecords) error {
 		wait = dnsInterval
 	}
 
-	return fmt.Errorf("after %s, %s; no domain was added", dnsFirstLook+(dnsRounds-1)*dnsInterval, missing)
+	return fmt.Errorf("after %d looks, %s apart, %s; no domain was added", dnsRounds, dnsInterval, missing)
 }
 
 // firstUnserved describes the first record a nameserver does not serve, or
@@ -433,7 +513,8 @@ func (p *liveProbe) firstUnserved(ctx context.Context, servers []string, records
 // Like sweep, it takes no context, so an interrupt cannot stop it.
 func (p *liveProbe) cleanupDNS() error {
 	const (
-		maxTries = 4
+		// The last look only checks what the tries before it did.
+		maxLooks = 5
 
 		// How long a create without an answer may take to show up.
 		settleWait = 30 * time.Second
@@ -456,7 +537,7 @@ func (p *liveProbe) cleanupDNS() error {
 	}
 
 	if err != nil {
-		return fmt.Errorf("DNS CLEANUP NOT CONFIRMED: the list of this run's records cannot be read; remove the ones named above by hand: %w", err)
+		return fmt.Errorf("DNS CLEANUP NOT CONFIRMED: the list of this run's records cannot be read; check the ones named above by hand: %w", err)
 	}
 
 	p.printf("cleanup: removing only the DNS records this run created, by their IDs")
@@ -469,12 +550,10 @@ func (p *liveProbe) cleanupDNS() error {
 
 	left := run.Records
 
-	for try := range maxTries {
-		if try > 0 {
+	for look := range maxLooks {
+		if look > 0 {
 			_ = p.sleep(ctx, 5*time.Second)
 		}
-
-		p.deleteRecords(ctx, run.Zone, left)
 
 		var listed []listedRecord
 
@@ -482,47 +561,61 @@ func (p *liveProbe) cleanupDNS() error {
 			continue
 		}
 
-		// A record of that name with another ID may be a second one that a
-		// retried create made. Nothing shows that it is ours, so it stays.
-		left = slices.DeleteFunc(slices.Clone(left), func(r *ownershipRecord) bool {
-			if slices.ContainsFunc(listed, func(l listedRecord) bool { return l.ID == r.ID }) {
-				return false
-			}
-
-			r.ID = 0
-
-			return !hasRecordNamed(listed, run.Zone.relative(r.name()))
-		})
-
-		if len(left) == 0 {
+		if left = run.Zone.remaining(listed, left); len(left) == 0 {
 			p.printf("cleanup: DNS confirmed, no record this run created is left")
 
 			return nil
 		}
+
+		if look < maxLooks-1 {
+			p.deleteRecords(ctx, run.Zone, listed, left)
+		}
 	}
 
-	var names []string
-
 	for _, record := range left {
-		id := fmt.Sprintf("record %d", record.ID)
+		id := fmt.Sprintf("ID %d", record.ID)
 		if record.ID == 0 {
 			id = "ID unknown, so it was not touched"
 		}
 
-		names = append(names, fmt.Sprintf("%s TXT (%s)", record.name(), id))
+		p.printByHand("check %s TXT (%s)", record.name(), id)
 	}
 
 	return errors.Join(
-		fmt.Errorf("DNS CLEANUP NOT CONFIRMED in the zone %s; check these and remove them by hand: %s",
-			run.Zone.Domain, strings.Join(names, ", ")),
+		fmt.Errorf("DNS CLEANUP NOT CONFIRMED in the zone %s; check the records in the lines above that start with %q",
+			run.Zone.Domain, byHandPrefix),
 		err)
 }
 
-// deleteRecords removes the records whose IDs are known. Whether a removal
+// remaining returns the records of a run that a listing still holds. A record
+// of the same name under another ID counts: it may be a second one that a
+// retried create made. Nothing shows that it is ours, so its ID is not kept.
+func (z dnsZone) remaining(listed []listedRecord, records []*ownershipRecord) []*ownershipRecord {
+	return slices.DeleteFunc(slices.Clone(records), func(r *ownershipRecord) bool {
+		if slices.ContainsFunc(listed, func(l listedRecord) bool { return l.ID == r.ID }) {
+			return false
+		}
+
+		r.ID = 0
+
+		return !z.lists(listed, r.name())
+	})
+}
+
+// deleteRecords removes the records that listed shows to be the run's own: the
+// ID alone is only what the DNS command said it created. Whether a removal
 // worked is for the next listing to say.
-func (p *liveProbe) deleteRecords(ctx context.Context, zone dnsZone, records []*ownershipRecord) {
+func (p *liveProbe) deleteRecords(ctx context.Context, zone dnsZone, listed []listedRecord, records []*ownershipRecord) {
 	for _, record := range records {
 		if record.ID == 0 {
+			continue
+		}
+
+		if !slices.ContainsFunc(listed, func(l listedRecord) bool {
+			return l.ID == record.ID && l.Type == "TXT" && zone.isNamed(l, record.name()) && l.Target == record.Value
+		}) {
+			p.printf("dns: record %d is not the one this run created for %s; left alone", record.ID, record.Domain)
+
 			continue
 		}
 

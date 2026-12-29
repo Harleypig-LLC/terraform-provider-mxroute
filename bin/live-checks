@@ -25,9 +25,13 @@ The record is also saved to a file, named at the start and the end of the run,
 so there is no need to pipe the output. Credentials and the account's other
 domains are masked in it. Read it through before pasting it into an issue all
 the same: IP addresses are not masked, and a username that is the start of a
-public name is masked inside that name too, which shows its outline. A message
-about a DNS record to add or remove by hand names it in full, with the
-account's verification name.
+public name is masked inside that name too, which shows its outline.
+
+The account's verification name, with which its ownership records start, is
+masked too, except in lines that start with "by hand:". They name records in
+full, for you to add or check: when the records cannot be created, and when
+their cleanup cannot be confirmed. Take those lines out before you publish a
+record.
 
 Checks:
   spam      run the three spam-write acceptance tests with their
@@ -47,7 +51,8 @@ Options:
   --confirm DOMAIN  confirm the run here instead of at a terminal, for a run
                     in a session that has none. DOMAIN must equal
                     MXROUTE_TEST_DOMAIN. Write the name out; never fill it in
-                    from the variable.
+                    from the variable. It catches a wrong name, and does not
+                    prove that anyone agreed to the run.
   --no-dns          leave DNS alone. The ownership TXT record of every name
                     the check adds must already exist. A name without one is
                     refused with HTTP 422; the cooldown check still works with
@@ -79,9 +84,11 @@ DNS:
   MXroute adds a domain only if its ownership TXT record is in DNS. Before the
   first check, the script reads the record it needs from the API, creates one
   for every name the checks add, and waits until every nameserver of the zone
-  serves them all, which takes a minute or more. After the last check it
-  removes them. It removes only the records it created, by their IDs, and
-  refuses a name that already has such a record.
+  serves them all. That takes a minute or more; the script gives up after 80
+  looks, which take about 20 minutes, or longer when a nameserver does not
+  answer. After the last check it removes the records. It removes one only if
+  it was not there before the run, and its ID, type, name and value are all
+  what this run created. It refuses a name that already has such a record.
 
   The DNS command gets these arguments, and must answer with JSON on stdout:
     domains list --all-rows --json
@@ -89,6 +96,8 @@ DNS:
     domains records-create ZONE_ID --type TXT --name NAME --target VALUE
         --ttl_sec 300 --json
     domains records-delete ZONE_ID RECORD_ID
+  A listed record needs its id, type, name and target. The command is stopped
+  after a minute.
   It does not get the MXroute credentials. Its messages are never shown,
   because they may hold a credential of its own.
 
@@ -106,6 +115,7 @@ contacts the account. Ctrl-C stops a check and still runs its cleanup; wait
 for that to finish. A key pressed in the instant the spam cleanup starts may
 be missed, so if the next check starts, press it again. Do not leave a run
 paused with Ctrl-Z: that can pause the cleanup too. Resume it with `fg`.
+Never put a time limit on a run: a killed script cleans up nothing.
 
 Exit codes:
   0  every check reached a verdict and cleaned up
@@ -462,6 +472,10 @@ if ((manage_dns)); then
   say "=== DNS: cleanup for $MXROUTE_TEST_DOMAIN ==="
 
   cleanup_apart dns-cleanup 'cleanup: DNS confirmed' || exit_status=1
+
+  # Said here too, because a cleanup that crashes says nothing.
+  grep -qs '^cleanup: DNS confirmed' "$work/dns-cleanup.log" \
+    || say "live-checks: DNS CLEANUP NOT CONFIRMED; look in the DNS zone for ownership records of $MXROUTE_TEST_DOMAIN and of names under it (the lines with \"dns: created\" give the IDs)"
 fi
 
 ((! interrupted)) || exit_status=1

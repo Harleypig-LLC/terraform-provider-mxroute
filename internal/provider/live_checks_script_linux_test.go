@@ -74,7 +74,7 @@ const fakeDNSToken = "sentinel-dns-token"
 // Each of the DNS_* variables names the subcommand it applies to: DNS_FAIL
 // refuses it, DNS_LOST does the work but reports a failure, DNS_JUNK does it
 // and answers with something other than JSON. DNS_KEEP has a removal do
-// nothing. DNS_KEY, "<signal> <subcommand> <n>", presses a key at the terminal
+// nothing, and DNS_ID is the ID a create claims to have made. DNS_KEY, "<signal> <subcommand> <n>", presses a key at the terminal
 // before the nth such call does its work.
 const fakeDNS = `#!/usr/bin/env bash
 env | grep -q '^MXROUTE_' && exit 9
@@ -95,13 +95,13 @@ case $2 in
   list) answer='[{"id":7,"domain":"example.org"},{"id":42,"domain":"harleydev.com"}]' ;;
   records-list)
     answer=''
-    while read -r id name _; do answer+=",{\"id\":$id,\"name\":\"$name\"}"; done < "$DIR/zone"
+    while read -r id name value; do [[ $value == domain-verified ]] && type=TXT || type=CNAME; answer+=",{\"id\":$id,\"type\":\"$type\",\"name\":\"$name\",\"target\":\"$value\"}"; done < "$DIR/zone"
     answer="[${answer#,}]" ;;
   records-create)
     [[ "$4 $5 $6 $8 ${10} ${11} ${12}" == '--type TXT --name --target --ttl_sec 300 --json' ]] || exit 6
     id=$((100 + $(grep -c '^domains records-create' "$DIR/dns-calls")))
     echo "$id $7 $9" >> "$DIR/zone"
-    answer="[{\"id\":$id}]" ;;
+    answer="[{\"id\":${DNS_ID:-$id}}]" ;;
   records-delete)
     [[ -n ${DNS_KEEP:-} ]] || { grep -v "^$4 " "$DIR/zone" > "$DIR/zone.new"; mv "$DIR/zone.new" "$DIR/zone"; } ;;
   *) exit 5 ;;

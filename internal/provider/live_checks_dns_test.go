@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeDNSHost imitates the DNS command and the nameservers in this process.
@@ -23,6 +25,15 @@ type fakeDNSHost struct {
 	next    int64
 	calls   []string
 
+	// targets replaces the value a record is listed with.
+	targets map[int64]string
+
+	// answer, if set, may replace what a call returns. It gets the subcommand.
+	answer func(verb string, out []byte) ([]byte, error)
+
+	// fullNames lists names in full, as some DNS commands may.
+	fullNames bool
+
 	// twice has every create make a second record, as a retried one may.
 	twice bool
 
@@ -31,7 +42,16 @@ type fakeDNSHost struct {
 	asked  int
 }
 
-func (f *fakeDNSHost) command(_ context.Context, args ...string) ([]byte, error) {
+func (f *fakeDNSHost) command(ctx context.Context, args ...string) ([]byte, error) {
+	out, err := f.run(ctx, args...)
+	if err == nil && f.answer != nil {
+		return f.answer(args[1], out)
+	}
+
+	return out, err
+}
+
+func (f *fakeDNSHost) run(_ context.Context, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, strings.Join(args, " "))
 
 	switch args[1] {
@@ -41,7 +61,17 @@ func (f *fakeDNSHost) command(_ context.Context, args ...string) ([]byte, error)
 	case "records-list":
 		var list []listedRecord
 		for id, name := range f.records {
-			list = append(list, listedRecord{ID: id, Name: name})
+			record := listedRecord{ID: id, Type: "TXT", Target: cmp.Or(f.targets[id], "domain-verified")}
+			if id <= 100 {
+				record.Type, record.Target = "CNAME", "elsewhere.example"
+			}
+
+			if f.fullNames {
+				name = strings.ToUpper(name) + ".harleydev.com."
+			}
+
+			record.Name = &name
+			list = append(list, record)
 		}
 
 		return json.Marshal(list)
@@ -188,6 +218,12 @@ func TestSetupDNS_refuses(t *testing.T) {
 		"other type":      {key("CNAME", fakeLabel, "domain-verified"), "", "no usable TXT record"},
 		"option as name":  {key("TXT", "--raw-body", "domain-verified"), "", "no usable TXT record"},
 		"dots in name":    {key("TXT", "a.b", "domain-verified"), "", "no usable TXT record"},
+		"no name":         {key("TXT", "", "domain-verified"), "", "no usable TXT record"},
+		"wildcard name":   {key("TXT", "*", "domain-verified"), "", "no usable TXT record"},
+		"space in name":   {key("TXT", "a b", "domain-verified"), "", "no usable TXT record"},
+		"no value":        {key("TXT", fakeLabel, ""), "", "no usable TXT record"},
+		"space in value":  {key("TXT", fakeLabel, "a b"), "", "no usable TXT record"},
+		"shell in value":  {key("TXT", fakeLabel, "a;b$(c)"), "", "no usable TXT record"},
 		"option as value": {key("TXT", fakeLabel, "--help"), "", "no usable TXT record"},
 		"no zone":         {"", `[{"id":8,"domain":"example.org"},{"id":9,"domain":"leydev.com"}]`, "no zone for " + fakeLiveDomain},
 		"other JSON":      {"", `[{"errors":"x"}]`, "no zone for " + fakeLiveDomain},
@@ -243,7 +279,7 @@ func TestCleanupDNS_second(t *testing.T) {
 	}
 
 	err := p.cleanupDNS()
-	if err == nil || !strings.Contains(err.Error(), "NOT CONFIRMED") || !strings.Contains(err.Error(), "ID unknown") {
+	if err == nil || !strings.Contains(err.Error(), "NOT CONFIRMED") || !strings.Contains(out.String(), "ID unknown") {
 		t.Errorf("error = %v, want the second record reported", err)
 	}
 
@@ -270,6 +306,295 @@ func TestCleanupDNS_unreadable(t *testing.T) {
 	}
 }
 
+// TestCleanupDNS_oddAnswers covers creates and listings that make no sense.
+// None may end in a confirmed cleanup, or cost a record of someone else.
+func TestCleanupDNS_oddAnswers(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]struct{ create, list string }{
+		"another record's ID": {create: `[{"id":1}]`},
+		"two records":         {create: `[{"id":101},{"id":1}]`},
+		"ID 0":                {create: `[{"id":0}]`},
+		"negative ID":         {create: `[{"id":-1}]`},
+		"empty list":          {list: `[]`},
+		"list without IDs":    {list: `[{"type":"A","name":"x"}]`},
+		"list without names":  {list: `[{"id":1,"type":"A"}]`},
+		"list without types":  {list: `[{"id":1,"name":"x"}]`},
+		"failed list":         {list: "fail"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			host := &fakeDNSHost{}
+			p, _, out := host.probe(t)
+			created := false
+
+			host.answer = func(verb string, answer []byte) ([]byte, error) {
+				switch {
+				case verb == "records-create":
+					created = true
+
+					return []byte(cmp.Or(tc.create, string(answer))), nil
+
+				case verb == "records-list" && created && tc.list == "fail":
+					return nil, errors.New("refused")
+
+				case verb == "records-list" && created:
+					return []byte(cmp.Or(tc.list, string(answer))), nil
+				}
+
+				return answer, nil
+			}
+
+			if err := p.setupDNS(t.Context(), []string{fakeLiveDomain}); (err == nil) != (tc.create == "") {
+				t.Errorf("setup error = %v", err)
+			}
+
+			err := p.cleanupDNS()
+			if err == nil || !strings.Contains(err.Error(), "NOT CONFIRMED") {
+				t.Errorf("error = %v, want one saying the cleanup is not confirmed", err)
+			}
+
+			if host.records[1] == "" || len(host.records) != 2 {
+				t.Errorf("records = %v, want both left", host.records)
+			}
+
+			assertOutput(t, out, "by hand: check "+fakeLabel+"."+fakeLiveDomain)
+		})
+	}
+}
+
+// TestCleanupDNS_provesOwnership covers an ID that now belongs to a record
+// with another value or name: it is left alone, and reported.
+func TestCleanupDNS_provesOwnership(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*fakeDNSHost){
+		"value": func(h *fakeDNSHost) { h.targets = map[int64]string{101: "v=spf1 -all"} },
+		"name":  func(h *fakeDNSHost) { h.records[101] = "mail" },
+		"type": func(h *fakeDNSHost) {
+			h.answer = func(_ string, out []byte) ([]byte, error) {
+				return bytes.ReplaceAll(out, []byte("TXT"), []byte("A")), nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			host := &fakeDNSHost{}
+			p, _, out := host.probe(t)
+
+			if err := p.setupDNS(t.Context(), []string{fakeLiveDomain}); err != nil {
+				t.Fatal(err)
+			}
+
+			change(host)
+
+			if err := p.cleanupDNS(); err == nil || host.records[101] == "" {
+				t.Errorf("error %v, records %v; want an error and the record left", err, host.records)
+			}
+
+			assertOutput(t, out, "record 101 is not the one this run created")
+		})
+	}
+}
+
+// TestCleanupDNS_lateRecord covers a create that fails, but whose record shows
+// up a little later.
+func TestCleanupDNS_lateRecord(t *testing.T) {
+	t.Parallel()
+
+	host := &fakeDNSHost{}
+	p, api, _ := host.probe(t)
+	due := api.now.Add(20 * time.Second)
+
+	host.answer = func(verb string, out []byte) ([]byte, error) {
+		if verb == "records-create" {
+			delete(host.records, 101)
+
+			return nil, errors.New("no answer")
+		}
+
+		return out, nil
+	}
+
+	list := p.dns.command
+	p.dns.command = func(ctx context.Context, args ...string) ([]byte, error) {
+		if !api.now.Before(due) {
+			host.records[101] = fakeLabel + ".e2e-unit"
+		}
+
+		return list(ctx, args...)
+	}
+
+	if err := p.setupDNS(t.Context(), []string{fakeLiveDomain}); err == nil {
+		t.Error("the setup accepted a failed create")
+	}
+
+	if err := p.cleanupDNS(); err == nil {
+		t.Error("the cleanup was confirmed before the late record appeared")
+	}
+}
+
+// TestCleanupDNS_triesOn covers removals that fail: at first only, and for one
+// record of several.
+func TestCleanupDNS_triesOn(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		failures  int // of the removals of record 101
+		confirmed bool
+		left      int
+	}{
+		"at first": {3, true, 1},
+		"always":   {100, false, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			host := &fakeDNSHost{}
+			p, _, _ := host.probe(t)
+
+			if err := p.setupDNS(t.Context(), p.cooldownNames()); err != nil {
+				t.Fatal(err)
+			}
+
+			failed := 0
+			p.dns.command = func(ctx context.Context, args ...string) ([]byte, error) {
+				if args[1] == "records-delete" && args[3] == "101" && failed < tc.failures {
+					failed++
+
+					return nil, errors.New("refused")
+				}
+
+				return host.command(ctx, args...)
+			}
+
+			if err := p.cleanupDNS(); (err == nil) != tc.confirmed || len(host.records) != tc.left {
+				t.Errorf("error %v, records left %v; want confirmed: %v, and %d left", err, host.records, tc.confirmed, tc.left)
+			}
+		})
+	}
+}
+
+// TestDNS_fullNames covers a DNS command that lists names in full, in another
+// letter case.
+func TestDNS_fullNames(t *testing.T) {
+	t.Parallel()
+
+	host := &fakeDNSHost{fullNames: true}
+	p, _, _ := host.probe(t)
+
+	if err := p.setupDNS(t.Context(), []string{fakeLiveDomain}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.setupDNS(t.Context(), []string{fakeLiveDomain}); !errors.Is(err, errRecordExists) {
+		t.Errorf("error = %v, want the existing record found", err)
+	}
+
+	if err := p.cleanupDNS(); err != nil || len(host.records) != 1 {
+		t.Errorf("error %v, records left %v", err, host.records)
+	}
+}
+
+// TestDNS_masksVerificationName covers the places the name can come from.
+func TestDNS_masksVerificationName(t *testing.T) {
+	t.Parallel()
+
+	const odd = "proof-of-ownership"
+
+	host := &fakeDNSHost{}
+	p, api, out := host.probe(t)
+
+	api.verificationKey = `{"success":false,"note":"` + fakeLabel + `"}`
+
+	if err := p.setupDNS(t.Context(), []string{fakeLiveDomain}); err == nil || strings.Contains(p.mask.apply(err.Error()), fakeLabel) {
+		t.Errorf("error = %v, want one without the name", err)
+	}
+
+	api.verificationKey = `{"record":{"type":"TXT","name":"` + odd + `","value":"domain-verified"}}`
+
+	if err := p.setupDNS(t.Context(), []string{fakeLiveDomain}); err != nil {
+		t.Fatal(err)
+	}
+
+	p.printf("add it as %s, or %s", fakeLabel, odd)
+
+	// The filter is another process, and learns the name from the run's files.
+	var filtered bytes.Buffer
+
+	env := liveEnv(map[string]string{
+		liveDirEnv: p.dir, liveLogEnv: filepath.Join(p.dir, "log"), liveRecordEnv: filepath.Join(p.dir, "record"),
+	})
+
+	in := strings.NewReader("message: " + odd + " " + fakeLabel + "\nby hand: add " + odd + "." + fakeLiveDomain + "\n")
+	if err := runLiveFilterLines(env, in, &filtered); err != nil {
+		t.Fatal(err)
+	}
+
+	if want := "message: [verification name] [verification name]\nby hand: add " + odd + "." + fakeLiveDomain + "\n"; filtered.String() != want {
+		t.Errorf("filtered to %q, want %q", filtered.String(), want)
+	}
+
+	if text := out.String(); strings.Contains(text, odd) || strings.Contains(text, fakeLabel) {
+		t.Errorf("output shows the verification name:\n%s", text)
+	}
+}
+
+// TestExecDNSCommand_stops covers a command that hangs, or whose child does,
+// with that child about to do something late.
+func TestExecDNSCommand_stops(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell")
+	}
+
+	for name, tc := range map[string]struct {
+		script, want string
+		limit        time.Duration
+	}{
+		"hangs":           {`(sleep 2; echo late > "$1") & sleep 60`, "no answer within", 300 * time.Millisecond},
+		"child holds on":  {`(sleep 2; echo late > "$1") & echo '[]'`, "could not be run to its end", time.Minute},
+		"output too long": {`head -c 17000000 /dev/zero; sleep 60`, "more than 16777216 bytes", 20 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			script, late := filepath.Join(dir, "script"), filepath.Join(dir, "late")
+
+			if err := os.WriteFile(script, []byte(tc.script), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			start := time.Now()
+
+			_, err := execDNSCommand("sh "+script+" "+late, tc.limit, 300*time.Millisecond)(t.Context())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+
+			if took := time.Since(start); took > 10*time.Second {
+				t.Errorf("took %s", took)
+			}
+
+			if name == "output too long" {
+				return
+			}
+
+			time.Sleep(3*time.Second - time.Since(start))
+
+			if _, err := os.Stat(late); err == nil {
+				t.Error("the child went on after the command was given up")
+			}
+		})
+	}
+}
+
 // TestExecDNSCommand_hidesOutput covers the errors of the real runner.
 func TestExecDNSCommand_hidesOutput(t *testing.T) {
 	t.Parallel()
@@ -289,7 +614,7 @@ func TestExecDNSCommand_hidesOutput(t *testing.T) {
 		"private-name-not-there x": "not found",
 		file:                       "could not be run",
 	} {
-		_, err := execDNSCommand(command)(t.Context(), "domains", "list")
+		_, err := execDNSCommand(command, dnsCommandTimeout, dnsCommandGrace)(t.Context(), "domains", "list")
 		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "private") {
 			t.Errorf("%s: error = %v, want %q and neither the command nor its output", command, err, want)
 		}

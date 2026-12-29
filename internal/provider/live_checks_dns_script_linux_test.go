@@ -72,7 +72,7 @@ func TestLiveScript_managesDNS(t *testing.T) {
 // TestLiveScript_dnsFailure covers a DNS command that is missing, refuses, or
 // answers with junk. Nothing but the verification key may be asked of MXroute.
 func TestLiveScript_dnsFailure(t *testing.T) {
-	const byHand = fakeLabel + "." + fakeLiveDomain + ` TXT "domain-verified"`
+	const byHand = "by hand: add " + fakeLabel + "." + fakeLiveDomain + ` TXT "domain-verified"`
 
 	cases := map[string]struct {
 		env  map[string]string
@@ -129,10 +129,10 @@ func TestLiveScript_dnsCreatedUnseen(t *testing.T) {
 				zoneLeft: fmt.Sprintf("101 %s.e2e-unit domain-verified\n", fakeLabel),
 			})
 
-			want := "DNS CLEANUP NOT CONFIRMED in the zone harleydev.com; check these and remove them by hand: " +
-				fakeLabel + "." + fakeLiveDomain + " TXT (ID unknown"
-			if run.code != 1 || !strings.Contains(run.record, want) {
-				t.Errorf("exit %d, want 1 and %q:\n%s", run.code, want, run.record)
+			want := "by hand: check " + fakeLabel + "." + fakeLiveDomain + " TXT (ID unknown"
+			if run.code != 1 || !strings.Contains(run.record, want) ||
+				!strings.Contains(run.record, "DNS CLEANUP NOT CONFIRMED in the zone harleydev.com") {
+				t.Errorf("exit %d, want 1, a cleanup not confirmed and %q:\n%s", run.code, want, run.record)
 			}
 
 			if countPrefix(run.dns, "domains records-delete") > 0 {
@@ -148,6 +148,7 @@ func TestLiveScript_dnsNotRemoved(t *testing.T) {
 		"fails":             {"DNS_FAIL": "records-delete"},
 		"has no effect":     {"DNS_KEEP": "1"},
 		"mode does not run": {"SILENT_MODE": "dns-cleanup"},
+		"mode crashes":      {"FAIL_MODE": "dns-cleanup"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := runLiveScript(t, scriptCase{
@@ -155,14 +156,28 @@ func TestLiveScript_dnsNotRemoved(t *testing.T) {
 				zoneLeft: fmt.Sprintf("101 %s.e2e-unit domain-verified\n", fakeLabel),
 			})
 
-			if run.code != 1 || strings.Contains(run.record, "DNS confirmed") {
-				t.Errorf("exit %d, want 1 and no confirmed DNS cleanup:\n%s", run.code, run.record)
+			if run.code != 1 || strings.Contains(run.record, "DNS confirmed") ||
+				!strings.Contains(run.record, "live-checks: DNS CLEANUP NOT CONFIRMED") {
+				t.Errorf("exit %d, want 1 and an unconfirmed DNS cleanup:\n%s", run.code, run.record)
 			}
 
-			if want := fakeLabel + "." + fakeLiveDomain + " TXT (record 101)"; name != "mode does not run" && !strings.Contains(run.record, want) {
+			if want := fakeLabel + "." + fakeLiveDomain + " TXT (ID 101)"; !strings.HasPrefix(name, "mode") && !strings.Contains(run.record, want) {
 				t.Errorf("the record lacks %q:\n%s", want, run.record)
 			}
 		})
+	}
+}
+
+// TestLiveScript_dnsOtherID covers a create that answers with the ID of a
+// record that was there before. runLiveScript checks that it is still there.
+func TestLiveScript_dnsOtherID(t *testing.T) {
+	run := runLiveScript(t, scriptCase{
+		args: []string{"limit"}, typed: fakeLiveDomain + "\n", env: map[string]string{"DNS_ID": "2"},
+		zoneLeft: fmt.Sprintf("101 %s.e2e-unit domain-verified\n", fakeLabel),
+	})
+
+	if run.code != 1 || !strings.Contains(run.record, "DNS CLEANUP NOT CONFIRMED") || countPrefix(run.dns, "domains records-delete") > 0 {
+		t.Errorf("exit %d, DNS calls %v; want 1, an unconfirmed cleanup and no removal:\n%s", run.code, run.dns, run.record)
 	}
 }
 
@@ -175,6 +190,10 @@ func TestLiveScript_dnsNotOurs(t *testing.T) {
 
 	if want := "cd3." + fakeLiveDomain + " already has an ownership record"; run.code != 1 || !strings.Contains(run.record, want) {
 		t.Errorf("exit %d, want 1 and %q:\n%s", run.code, want, run.record)
+	}
+
+	if strings.Contains(run.record, "by hand") {
+		t.Errorf("the record asks for one that exists:\n%s", run.record)
 	}
 
 	if countPrefix(run.dns, "domains records-create")+countPrefix(run.dns, "domains records-delete") > 0 {
@@ -222,6 +241,26 @@ func TestLiveScript_proposesName(t *testing.T) {
 
 	if len(proposed) != 2 {
 		t.Errorf("two runs were offered the same name: %v", proposed)
+	}
+}
+
+// TestLiveScript_endDNS covers the signals of a closed terminal and a stopped
+// session, which no key sends.
+func TestLiveScript_endDNS(t *testing.T) {
+	for _, signal := range []string{"TERM", "HUP"} {
+		for call, created := range map[string]int{"records-create 2": 2, "records-delete 1": 5} {
+			t.Run(call+", "+signal, func(t *testing.T) {
+				run := runLiveScript(t, scriptCase{
+					args: []string{"cooldown"}, typed: fakeLiveDomain + "\n",
+					env: map[string]string{"DNS_KEY": signal + " " + call},
+				})
+
+				if deleted := countPrefix(run.dns, "domains records-delete"); run.code != 1 || deleted != created ||
+					!strings.Contains(run.output, "cleanup: DNS confirmed") {
+					t.Errorf("exit %d, removed %d; want 1, %d removed and a confirmed cleanup:\n%s", run.code, deleted, created, run.output)
+				}
+			})
+		}
 	}
 }
 
