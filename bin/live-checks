@@ -63,7 +63,10 @@ Before running:
 
 You are asked to type the test domain, at the terminal, before anything
 contacts the account. Ctrl-C stops a check and still runs its cleanup; wait
-for that to finish. The script refuses to run when CI is set.
+for that to finish. A key pressed in the instant the spam cleanup starts may
+be missed, so if the next check starts, press it again. Do not leave a run
+paused with Ctrl-Z: that can pause the cleanup too. Resume it with `fg`.
+The script refuses to run when CI is set.
 
 Exit codes:
   0  every check reached a verdict and cleaned up
@@ -90,12 +93,20 @@ say() {
 #-----------------------------------------------------------------------------
 # Copy stdin to stdout, to the record and to the log file $1, with everything
 # secret masked. The masking is in Go, shared with the checks.
+#
+# Ignoring the signals is not enough: a starting Go program sets its own action
+# for SIGQUIT and SIGTERM, even where they were ignored. So the filter also
+# gets a process group of its own, which no key at the terminal signals.
 filter() {
   trap '' INT QUIT TERM HUP PIPE
 
+  set -m
+
   MXROUTE_LIVE_CHECK=filter MXROUTE_LIVE_CHECK_DIR=$work \
     MXROUTE_LIVE_CHECK_LOG=$1 MXROUTE_LIVE_CHECK_RECORD=$record \
-    "$work/live.test" -test.run '^TestLiveCheck$' 3>&1 > /dev/null 2>&1
+    "$work/live.test" -test.run '^TestLiveCheck$' <&0 3>&1 > /dev/null 2>&1 &
+
+  wait "$!"
 }
 
 #-----------------------------------------------------------------------------
@@ -158,6 +169,52 @@ run_spam_tests() {
 }
 
 #-----------------------------------------------------------------------------
+# Note a signal instead of ending on it. A trapped signal keeps its default
+# action in the checks themselves.
+#
+# The trap must run no simple command, and a plain assignment is one. Between
+# the forks of a pipeline, bash waits for the pipeline's first program after
+# such a command and takes over its exit status. If that program was
+# interrupted too, `set -e` then ends the script, before any cleanup.
+note_interrupts() {
+  trap '((interrupted = 1))' INT QUIT TERM HUP
+}
+
+#-----------------------------------------------------------------------------
+finish_spam() {
+  live_mode spam-finish 'VERDICT: ' && ((! output_lost))
+}
+
+#-----------------------------------------------------------------------------
+# Run finish_spam where no second Ctrl-C or Ctrl-\ can stop it: in a process
+# group of its own, for the reason given at filter. The signals are ignored
+# before the fork, because a subshell starts with trapped signals back at their
+# default action.
+finish_spam_apart() {
+  local job status
+
+  trap '' INT QUIT TERM HUP
+
+  set -m
+  finish_spam &
+  job=$!
+  set +m
+
+  note_interrupts
+
+  # A noted signal ends the wait, but not the job.
+  while :; do
+    status=0
+    wait "$job" || status=$?
+
+    ((status > 128)) || break
+    kill -0 "$job" 2> /dev/null || break
+  done
+
+  return "$status"
+}
+
+#-----------------------------------------------------------------------------
 run_check() {
   say ''
   say "=== live check: $1 ($MXROUTE_TEST_DOMAIN) ==="
@@ -174,11 +231,8 @@ run_check() {
   run_spam_tests
 
   # Terraform normally destroys what the tests add; this covers a failed
-  # destroy and an interrupted run, so a second Ctrl-C must not stop it.
-  (
-    trap '' INT QUIT TERM HUP
-    live_mode spam-finish 'VERDICT: ' && ((! output_lost))
-  )
+  # destroy and an interrupted run.
+  finish_spam_apart
 }
 
 #-----------------------------------------------------------------------------
@@ -235,8 +289,9 @@ repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) \
   || die 'cannot locate the repository root'
 
 # From here a closed output must not stop the script. Ignoring the signal turns
-# a write to it into an error.
-trap '' PIPE
+# a write to it into an error. TTOU would stop what runs in a process group of
+# its own when it writes to a terminal set to `tostop`.
+trap '' PIPE TTOU
 
 work=$(mktemp -d) || die 'cannot create a temporary directory'
 
@@ -270,9 +325,8 @@ record=$(mktemp "${TMPDIR:-/tmp}/live-checks-record.XXXXXX") \
 
 printf 'Saving the record to %s\n' "$record" > /dev/tty || :
 
-# From here Ctrl-C is only noted, so that the cleanup after it still runs. A
-# trapped signal keeps its default action in the checks themselves.
-trap 'interrupted=1' INT QUIT TERM HUP
+# From here Ctrl-C is only noted, so that the cleanup after it still runs.
+note_interrupts
 
 exit_status=0
 

@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -39,6 +41,7 @@ cat > "$out" << 'STUB'
 #!/usr/bin/env bash
 [[ $MXROUTE_LIVE_CHECK == filter ]] && exec "$REAL" "$@"
 echo "$MXROUTE_LIVE_CHECK confirmed=$MXROUTE_LIVE_CHECK_CONFIRMED tf=${TF_ACC_TERRAFORM_PATH:-} acc=${TF_ACC:-} host=${TF_ACC_PROVIDER_HOST:-} log=${TF_LOG:-}${TF_ACC_LOG_PATH:-}." >> "$CALLS"
+[[ $MXROUTE_LIVE_CHECK == spam-finish ]] && grep SigIgn "/proc/$PPID/status" > "$DIR/ignored"
 [[ $MXROUTE_LIVE_CHECK == "${FAIL_MODE:-}" ]] && exit 1
 [[ $MXROUTE_LIVE_CHECK == "${SILENT_MODE:-}" ]] && exit 0
 [[ $MXROUTE_LIVE_CHECK == spam ]] || exec "$REAL" -test.run '^TestLiveCheckOnFake$'
@@ -46,7 +49,7 @@ echo "leak $MXROUTE_API_KEY $MXROUTE_USERNAME $MXROUTE_SERVER live.example on $M
 if [[ -n ${INTERRUPT_SPAM:-} ]]; then
   mktemp -d "${TMPDIR:-/tmp}/plugin.XXXXXX" > /dev/null
   mktemp -d "${TF_ACC_TEMP_DIR:-${TMPDIR:-/tmp}}/plugintest.XXXXXX" > /dev/null
-  # Until the filter is up, the signal can end it.
+  # The filter must be reading: a real run is interrupted after its start.
   until grep -qs leak "$DIR"/tmp/*/spam.log; do sleep 0.01; done
   trap 'echo "written after the interrupt"; exit 1' "$INTERRUPT_SPAM"
   kill -s "$INTERRUPT_SPAM" 0
@@ -68,6 +71,52 @@ const spamAllPass = `--- PASS: TestAccSpamSettingsResource (1.00s)
 
 // fakeAPIEnv holds the address of the fake API for TestLiveCheckOnFake.
 const fakeAPIEnv = "LIVE_CHECK_TEST_FAKE_API"
+
+// interruptStartEnv makes one run of this binary press a key as it starts,
+// before main: "<signal> <run>", where a check's run is its mode and a filter's
+// is the name of the log it writes.
+const interruptStartEnv = "LIVE_CHECK_TEST_INTERRUPT_START"
+
+// A Go program already handles SIGQUIT in its own way here, whatever it
+// inherited, and nothing in this package has had the chance to change that.
+var _ = interruptAtStart()
+
+func interruptAtStart() error {
+	starting := os.Getenv(liveCheckEnv)
+	if starting == "filter" {
+		starting = filepath.Base(os.Getenv(liveLogEnv))
+	}
+
+	name, run, _ := strings.Cut(os.Getenv(interruptStartEnv), " ")
+	if run == "" || run != starting {
+		return nil
+	}
+
+	signals := map[string]syscall.Signal{"INT": syscall.SIGINT, "QUIT": syscall.SIGQUIT}
+
+	terminal, err := os.Open("/dev/tty")
+	if err != nil {
+		panic(err)
+	}
+
+	defer func() { _ = terminal.Close() }()
+
+	// A key signals the terminal's foreground process group. Doing the same
+	// here delivers the signal before this function returns.
+	var group int32
+
+	// #nosec G103 -- an ioctl takes a pointer.
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, terminal.Fd(), syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&group)))
+	if errno != 0 {
+		panic(errno)
+	}
+
+	if err := syscall.Kill(-int(group), signals[name]); err != nil {
+		panic(err)
+	}
+
+	return nil
+}
 
 // TestLiveCheckOnFake is not a test: it is TestLiveCheck pointed at the fake
 // API of a script test, which runs it in a process of its own.
@@ -109,12 +158,20 @@ type scriptCase struct {
 
 	// started is given the terminal just before the script starts.
 	started func(terminal *os.File)
+
+	// signalAtFork is sent to the script alone, at the moment it has started
+	// the spam tests but not yet their filter.
+	signalAtFork syscall.Signal
 }
 
 type scriptRun struct {
 	output, terminal, record string
-	calls                    []string
-	code                     int
+
+	// ignored is the mask of signals the spam cleanup's shell ignores.
+	ignored uint64
+
+	calls []string
+	code  int
 }
 
 // openTerminal returns the two ends of a new pseudo-terminal.
@@ -210,9 +267,71 @@ func scriptEnv(t *testing.T, tc scriptCase, dir, fakeAPI string) []string {
 	return list
 }
 
+// sessionProcesses returns the live processes of a session, whatever their
+// process group.
+func sessionProcesses(session int) ([]int, error) {
+	stats, err := filepath.Glob("/proc/[0-9]*/stat")
+	if err != nil {
+		return nil, err
+	}
+
+	var pids []int
+
+	for _, file := range stats {
+		stat, err := os.ReadFile(file) // #nosec G304 -- a path under /proc
+		if err != nil {
+			continue // it has ended since the listing
+		}
+
+		// The name, in parentheses, may itself hold spaces and parentheses. The
+		// state, parent, group and session follow it.
+		text := string(stat)
+		fields := strings.Fields(text[strings.LastIndex(text, ")")+1:])
+
+		if len(fields) < 4 || fields[3] != strconv.Itoa(session) || fields[0] == "Z" || fields[0] == "X" {
+			continue
+		}
+
+		pid, err := strconv.Atoi(filepath.Base(filepath.Dir(file)))
+		if err != nil {
+			return nil, err
+		}
+
+		pids = append(pids, pid)
+	}
+
+	return pids, nil
+}
+
+// killSession kills every process of a session. It looks again until none is
+// left, because one may fork while the others are being killed.
+func killSession(session int) error {
+	for range 100 {
+		pids, err := sessionProcesses(session)
+		if err != nil || len(pids) == 0 {
+			return err
+		}
+
+		for _, pid := range pids {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return err
+			}
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	return fmt.Errorf("session %d still has processes", session)
+}
+
 // runWithDeadline runs cmd, which must have a session of its own, and kills all
-// of that session if it is not done in time.
-func runWithDeadline(cmd *exec.Cmd, limit time.Duration) error {
+// of that session if it is not done in time. If started is set, it is called
+// with the process ID first.
+func runWithDeadline(cmd *exec.Cmd, limit time.Duration, started func(pid int) error) error {
+	// A backstop: a process that escapes the kill and holds the output open
+	// must not keep Wait from returning.
+	cmd.WaitDelay = 10 * time.Second
+
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -220,8 +339,15 @@ func runWithDeadline(cmd *exec.Cmd, limit time.Duration) error {
 	killed := make(chan error, 1)
 
 	// The children share the output, so killing cmd alone would leave Wait
-	// waiting for them.
-	timer := time.AfterFunc(limit, func() { killed <- syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	// waiting for them. The script gives some of them a process group of their
+	// own, so killing its group is not enough either.
+	timer := time.AfterFunc(limit, func() { killed <- killSession(cmd.Process.Pid) })
+
+	if started != nil {
+		if err := started(cmd.Process.Pid); err != nil {
+			return errors.Join(err, killSession(cmd.Process.Pid), cmd.Wait())
+		}
+	}
 
 	err := cmd.Wait()
 	if !timer.Stop() {
@@ -229,6 +355,65 @@ func runWithDeadline(cmd *exec.Cmd, limit time.Duration) error {
 	}
 
 	return err
+}
+
+// signalAtNextFork traces pid, which must have been started with
+// SysProcAttr.Ptrace by this thread. Once ready reports true, it sends the
+// signal at the next fork, while the parent is stopped there, and lets go.
+func signalAtNextFork(pid int, signal syscall.Signal, ready func() bool) error {
+	var status syscall.WaitStatus
+
+	if _, err := syscall.Wait4(pid, &status, 0, nil); err != nil {
+		return err
+	}
+
+	const forks = syscall.PTRACE_O_TRACEFORK | syscall.PTRACE_O_TRACEVFORK | syscall.PTRACE_O_TRACECLONE
+	if err := syscall.PtraceSetOptions(pid, forks); err != nil {
+		return err
+	}
+
+	pass := 0
+
+	for {
+		if err := syscall.PtraceCont(pid, pass); err != nil {
+			return err
+		}
+
+		if _, err := syscall.Wait4(pid, &status, 0, nil); err != nil {
+			return err
+		}
+
+		if !status.Stopped() {
+			return fmt.Errorf("the script ended before the fork: %#x", status)
+		}
+
+		pass = int(status.StopSignal())
+		if status.StopSignal() == syscall.SIGTRAP {
+			pass = 0
+		}
+
+		if status.TrapCause() <= 0 {
+			continue
+		}
+
+		// The new process is traced too, and starts stopped.
+		child, err := syscall.PtraceGetEventMsg(pid)
+		if err != nil {
+			return err
+		}
+
+		if _, err := syscall.Wait4(int(child), &status, syscall.WALL, nil); err != nil {
+			return err
+		}
+
+		if err := syscall.PtraceDetach(int(child)); err != nil {
+			return err
+		}
+
+		if ready() {
+			return errors.Join(syscall.Kill(pid, signal), syscall.PtraceDetach(pid))
+		}
+	}
 }
 
 // runLiveScript runs the script and checks what holds for every run: no
@@ -275,6 +460,29 @@ func runLiveScript(t *testing.T, tc scriptCase) scriptRun {
 		cmd.SysProcAttr.Ctty = 3
 	}
 
+	var atStart func(pid int) error
+
+	if tc.signalAtFork != 0 {
+		// Only the thread that started a process may trace it.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		cmd.SysProcAttr.Ptrace = true
+
+		// The script forks next for the spam tests once it has said this.
+		atStart = func(pid int) error {
+			return signalAtNextFork(pid, tc.signalAtFork, func() bool {
+				records, _ := filepath.Glob(filepath.Join(dir, "tmp", "live-checks-record.*"))
+
+				return slices.ContainsFunc(records, func(file string) bool {
+					record, err := os.ReadFile(file) // #nosec G304 G703 -- in the test's own directory
+
+					return err == nil && strings.Contains(string(record), "The spam tests run through Terraform")
+				})
+			})
+		}
+	}
+
 	if _, err := io.WriteString(master, tc.typed); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +503,7 @@ func runLiveScript(t *testing.T, tc scriptCase) scriptRun {
 	}()
 
 	// A run takes a second or two.
-	err := runWithDeadline(cmd, time.Minute)
+	err := runWithDeadline(cmd, time.Minute, atStart)
 	_ = slave.Close()
 
 	<-copied
@@ -333,6 +541,12 @@ func (r *scriptRun) readFiles(t *testing.T, dir string) {
 
 	if logged, err := os.ReadFile(filepath.Join(dir, "calls")); err == nil {
 		r.calls = strings.Split(strings.TrimSpace(string(logged)), "\n")
+	}
+
+	if status, err := os.ReadFile(filepath.Join(dir, "ignored")); err == nil {
+		if _, err := fmt.Sscanf(string(status), "SigIgn: %x", &r.ignored); err != nil {
+			t.Fatalf("%v in %q", err, status)
+		}
 	}
 
 	left, err := filepath.Glob(filepath.Join(dir, "tmp", "*"))
@@ -389,19 +603,24 @@ func (r scriptRun) call(t *testing.T, mode string) string {
 func TestRunWithDeadline(t *testing.T) {
 	var output bytes.Buffer
 
-	cmd := exec.CommandContext(t.Context(), "bash", "-c", "sleep 20 & echo started; sleep 20")
+	// With `set -m`, the first child gets a process group of its own.
+	cmd := exec.CommandContext(t.Context(), "bash", "-c", "set -m; sleep 20 & set +m; echo started; sleep 20")
 	cmd.Stdout = &output
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	start := time.Now()
 
-	err := runWithDeadline(cmd, 500*time.Millisecond)
+	err := runWithDeadline(cmd, 500*time.Millisecond, nil)
 	if err == nil || !strings.Contains(err.Error(), "killed after") || output.String() != "started\n" {
 		t.Errorf("error = %v, output %q; want it killed, with its output kept", err, output.String())
 	}
 
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("took %s: a child outlived the deadline", took)
+	}
+
+	if left, err := sessionProcesses(cmd.Process.Pid); err != nil || len(left) > 0 {
+		t.Errorf("processes left behind: %v (%v)", left, err)
 	}
 }
 
@@ -636,6 +855,95 @@ func TestLiveScript_interrupt(t *testing.T) {
 
 			if _, end, _ := strings.Cut(run.output, "cleanup: confirmed"); !strings.Contains(end, "The record is in") {
 				t.Errorf("the script did not wait for the cleanup:\n%s", run.output)
+			}
+		})
+	}
+}
+
+// TestLiveScript_interruptAtStart covers a key pressed while the cleanup, or a
+// filter, is still starting and cannot handle a signal yet.
+func TestLiveScript_interruptAtStart(t *testing.T) {
+	for _, signal := range []string{"INT", "QUIT"} {
+		for _, starting := range []string{"spam-finish", "spam-finish.log"} {
+			t.Run(starting+", "+signal, func(t *testing.T) {
+				run := runLiveScript(t, scriptCase{
+					args: []string{"all"}, typed: fakeLiveDomain + "\n",
+					env: map[string]string{interruptStartEnv: signal + " " + starting},
+				})
+
+				if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+					t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
+				}
+
+				if _, end, _ := strings.Cut(run.output, "cleanup: confirmed"); !strings.Contains(end, "The record is in") {
+					t.Errorf("the script did not wait for the cleanup:\n%s", run.output)
+				}
+			})
+		}
+
+		// The check may or may not have started, but its output has a reader.
+		t.Run("limit.log, "+signal, func(t *testing.T) {
+			run := runLiveScript(t, scriptCase{
+				args: []string{"limit"}, typed: fakeLiveDomain + "\n",
+				env: map[string]string{interruptStartEnv: signal + " limit.log"},
+			})
+
+			if run.code != 1 || strings.Contains(run.output, "part of the output was lost") {
+				t.Errorf("exit %d, want 1 and no lost output:\n%s", run.code, run.output)
+			}
+		})
+	}
+}
+
+// TestLiveScript_interruptBetweenForks covers a signal that reaches the script
+// after it has started the spam tests, but before it has started their filter.
+// The tests fail here, as interrupted ones do.
+func TestLiveScript_interruptBetweenForks(t *testing.T) {
+	for name, signal := range map[string]syscall.Signal{"INT": syscall.SIGINT, "QUIT": syscall.SIGQUIT} {
+		t.Run(name, func(t *testing.T) {
+			run := runLiveScript(t, scriptCase{
+				args: []string{"all"}, typed: fakeLiveDomain + "\n", signalAtFork: signal,
+				env: map[string]string{"FAIL_MODE": liveCheckSpam},
+			})
+
+			if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+				t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
+			}
+
+			if _, end, _ := strings.Cut(run.output, "cleanup: confirmed"); !strings.Contains(end, "The record is in") {
+				t.Errorf("the script did not run the cleanup:\n%s", run.output)
+			}
+		})
+	}
+}
+
+// TestLiveScript_cleanupIgnoresSignals covers a key pressed while the spam
+// cleanup is being forked. Its shell can only have the signals ignored this
+// way if the script ignored them before the fork: a trap would be reset.
+func TestLiveScript_cleanupIgnoresSignals(t *testing.T) {
+	run := runLiveScript(t, scriptCase{args: []string{"spam"}, typed: fakeLiveDomain + "\n"})
+
+	for _, signal := range []syscall.Signal{syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM} {
+		if run.ignored&(1<<(signal-1)) == 0 {
+			t.Errorf("the cleanup starts with %v not ignored (mask %#x)", signal, run.ignored)
+		}
+	}
+}
+
+// TestLiveScript_tostop covers a terminal that stops background writers, which
+// is what the filter and the cleanup of the spam check are to it.
+func TestLiveScript_tostop(t *testing.T) {
+	for silent, want := range map[string]string{"": "cleanup: confirmed", "spam-finish": "spam-finish ended without its result line"} {
+		t.Run("silent: "+silent, func(t *testing.T) {
+			run := runLiveScript(t, scriptCase{
+				args:    []string{"spam"},
+				command: `stty tostop < /dev/tty && exec ../../bin/live-checks "$@" > /dev/tty 2>&1`,
+				typed:   fakeLiveDomain + "\n",
+				env:     map[string]string{"SILENT_MODE": silent},
+			})
+
+			if !strings.Contains(run.terminal, want) {
+				t.Errorf("exit %d, the terminal lacks %q:\n%s", run.code, want, run.terminal)
 			}
 		})
 	}
