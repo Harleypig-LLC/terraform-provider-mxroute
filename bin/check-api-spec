@@ -44,23 +44,27 @@ usage_error() {
 }
 
 #-----------------------------------------------------------------------------
-# Succeed if file $1 looks like an OpenAPI document: YAML, with or without
-# quotes on the key, or JSON, whose keys can be in any order. Either may start
-# with a byte-order mark. HTML is refused first, because a documentation page
-# can have a whole spec embedded in it.
+# Succeed if file $1 looks like an OpenAPI document: YAML with a top-level
+# openapi key, quoted or not, or JSON, whose keys can be in any order. The
+# version must follow the key, because a plain-text error can start a line with
+# "openapi:". HTML is refused first, because a documentation page can have a
+# whole spec embedded in it. A byte-order mark is allowed.
 is_openapi() {
-  local bom=$'\xef\xbb\xbf' start
+  local bom=$'\xef\xbb\xbf' first
 
-  start=$(head -c 512 -- "$1")
-  start=${start#"$bom"}
-  start=${start#"${start%%[![:space:]]*}"}
+  # The first character that is not white space or part of a byte-order mark.
+  first=$(LC_ALL=C tr -d '[:space:]\000\357\273\277' < "$1" | head -c 1)
 
-  case $start in
-    '<'*) return 1 ;;
+  case $first in
+    '<') return 1 ;;
 
-    '{'*) grep -qE '"openapi"[[:space:]]*:[[:space:]]*"[0-9]' -- "$1" ;;
+    '{') grep -qE '"openapi"[[:space:]]*:[[:space:]]*"[0-9]' -- "$1" ;;
 
-    *) LC_ALL=C grep -qE "^($bom)?(openapi|\"openapi\"|'openapi'):" -- "$1" ;;
+    *)
+      LC_ALL=C grep -qE \
+        "^($bom)?(openapi|\"openapi\"|'openapi')[[:space:]]*:[[:space:]]*[\"']?[0-9]" \
+        -- "$1"
+      ;;
   esac
 }
 
