@@ -365,8 +365,10 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 			"so that the MXroute credentials are not sent to another address", method, path, resp.StatusCode)
 	}
 
+	// With an error status, a body that breaks off is handled below like any
+	// other that cannot be decoded: the status is what matters.
 	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
+	if err != nil && resp.StatusCode < http.StatusBadRequest {
 		return fmt.Errorf("reading response body: %w", err)
 	}
 
