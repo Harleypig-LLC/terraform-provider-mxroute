@@ -7,11 +7,11 @@
   `MXROUTE_TEST_DOMAIN` and accepts only `e2e-<run>.harleydev.com` names. The
   decision is unchanged.
 - Note (2026-12-29): *Context* and *Decision* stay as written in 2026-07, when
-  harleydev's runner was the only way to do a live run. This repository now
-  has a second one, `bin/live-checks`, which answers specific questions about
-  the live API. It too is run by hand, accepts only an
-  `e2e-<run>.harleydev.com` test domain, asks for confirmation, and refuses to
-  run in CI. The decision is unchanged.
+  harleydev's runner was the only guarded way to do a live run. This
+  repository now has a second guarded one, `bin/live-checks`, which answers
+  specific questions about the live API. It too is run by hand, accepts only
+  an `e2e-<run>.harleydev.com` test domain, asks for confirmation, and refuses
+  to run in CI. The decision is unchanged.
 
 ## Context
 
