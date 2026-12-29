@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -78,18 +77,18 @@ func (r *EmailAccountResource) Schema(ctx context.Context, req resource.SchemaRe
 			"domain":   requiredReplaceString("The domain the mailbox belongs to (e.g. `example.com`). Changing this replaces the resource."),
 			"username": requiredReplaceString("The local part of the address (the name before the `@`). Changing this replaces the resource."),
 			"password_wo": schema.StringAttribute{
-				MarkdownDescription: "The mailbox password. This is a write-only attribute: it is sent to the API but never stored in Terraform state. **Required when creating** a mailbox; it may be omitted for a mailbox that already exists, in which case the password is left unchanged. To rotate the password on an existing mailbox, set the new value and bump `password_wo_version`. Must be 8 to 72 characters. The API also enforces the mail server's own complexity rules: use a mix of uppercase, lowercase, numbers, and special characters, or the request fails with a `VALIDATION_ERROR`.",
+				MarkdownDescription: "The mailbox password. This is a write-only attribute: it is sent to the API but never stored in Terraform state. **Required when creating** a mailbox; it may be omitted for a mailbox that already exists, in which case the password is left unchanged. To rotate the password on an existing mailbox, set the new value and bump `password_wo_version`. Must be 8 to 64 bytes long in UTF-8: an ASCII letter, digit or symbol is one byte, and any other character is two to four. The API also enforces the mail server's own complexity rules: use a mix of uppercase, lowercase, numbers, and special characters, or the request fails with a `VALIDATION_ERROR`.",
 				Optional:            true,
 				WriteOnly:           true,
 				// ICEBOX: password complexity validator (uppercase / lowercase /
 				// digit / special) — mirror the server rule at plan time so users
 				// fail on plan, not apply. Deferred: the spec declares only a
-				// length of 8-72 (no pattern) and leaves complexity to "the
+				// length of 8-64 bytes (no pattern) and leaves complexity to "the
 				// selected mail server's character and strength requirements",
 				// so the policy varies by server and a client-side regex could
 				// reject passwords the API accepts.
 				Validators: []validator.String{
-					stringvalidator.LengthBetween(8, 72),
+					byteLengthValidator{minBytes: 8, maxBytes: 64},
 				},
 			},
 			"password_wo_version": schema.Int64Attribute{
