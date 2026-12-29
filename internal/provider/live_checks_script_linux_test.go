@@ -46,7 +46,7 @@ echo "leak $MXROUTE_API_KEY $MXROUTE_USERNAME $MXROUTE_SERVER live.example on $M
 if [[ -n ${INTERRUPT_SPAM:-} ]]; then
   mktemp -d "${TMPDIR:-/tmp}/plugin.XXXXXX" > /dev/null
   mktemp -d "${TF_ACC_TEMP_DIR:-${TMPDIR:-/tmp}}/plugintest.XXXXXX" > /dev/null
-  # Until the filter is up, the signal can end it.
+  # The filter must be reading: a real run is interrupted after its start.
   until grep -qs leak "$DIR"/tmp/*/spam.log; do sleep 0.01; done
   trap 'echo "written after the interrupt"; exit 1' "$INTERRUPT_SPAM"
   kill -s "$INTERRUPT_SPAM" 0
@@ -68,6 +68,52 @@ const spamAllPass = `--- PASS: TestAccSpamSettingsResource (1.00s)
 
 // fakeAPIEnv holds the address of the fake API for TestLiveCheckOnFake.
 const fakeAPIEnv = "LIVE_CHECK_TEST_FAKE_API"
+
+// interruptStartEnv makes one run of this binary press a key as it starts,
+// before main: "<signal> <run>", where a check's run is its mode and a filter's
+// is the name of the log it writes.
+const interruptStartEnv = "LIVE_CHECK_TEST_INTERRUPT_START"
+
+// A Go program already handles SIGQUIT in its own way here, whatever it
+// inherited, and nothing in this package has had the chance to change that.
+var _ = interruptAtStart()
+
+func interruptAtStart() error {
+	starting := os.Getenv(liveCheckEnv)
+	if starting == "filter" {
+		starting = filepath.Base(os.Getenv(liveLogEnv))
+	}
+
+	name, run, _ := strings.Cut(os.Getenv(interruptStartEnv), " ")
+	if run == "" || run != starting {
+		return nil
+	}
+
+	signals := map[string]syscall.Signal{"INT": syscall.SIGINT, "QUIT": syscall.SIGQUIT}
+
+	terminal, err := os.Open("/dev/tty")
+	if err != nil {
+		panic(err)
+	}
+
+	defer func() { _ = terminal.Close() }()
+
+	// A key signals the terminal's foreground process group. Doing the same
+	// here delivers the signal before this function returns.
+	var group int32
+
+	// #nosec G103 -- an ioctl takes a pointer.
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, terminal.Fd(), syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&group)))
+	if errno != 0 {
+		panic(errno)
+	}
+
+	if err := syscall.Kill(-int(group), signals[name]); err != nil {
+		panic(err)
+	}
+
+	return nil
+}
 
 // TestLiveCheckOnFake is not a test: it is TestLiveCheck pointed at the fake
 // API of a script test, which runs it in a process of its own.
@@ -636,6 +682,60 @@ func TestLiveScript_interrupt(t *testing.T) {
 
 			if _, end, _ := strings.Cut(run.output, "cleanup: confirmed"); !strings.Contains(end, "The record is in") {
 				t.Errorf("the script did not wait for the cleanup:\n%s", run.output)
+			}
+		})
+	}
+}
+
+// TestLiveScript_interruptAtStart covers a key pressed while the cleanup, or a
+// filter, is still starting and cannot handle a signal yet.
+func TestLiveScript_interruptAtStart(t *testing.T) {
+	for _, signal := range []string{"INT", "QUIT"} {
+		for _, starting := range []string{"spam-finish", "spam-finish.log"} {
+			t.Run(starting+", "+signal, func(t *testing.T) {
+				run := runLiveScript(t, scriptCase{
+					args: []string{"all"}, typed: fakeLiveDomain + "\n",
+					env: map[string]string{interruptStartEnv: signal + " " + starting},
+				})
+
+				if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+					t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
+				}
+
+				if _, end, _ := strings.Cut(run.output, "cleanup: confirmed"); !strings.Contains(end, "The record is in") {
+					t.Errorf("the script did not wait for the cleanup:\n%s", run.output)
+				}
+			})
+		}
+
+		// The check may or may not have started, but its output has a reader.
+		t.Run("limit.log, "+signal, func(t *testing.T) {
+			run := runLiveScript(t, scriptCase{
+				args: []string{"limit"}, typed: fakeLiveDomain + "\n",
+				env: map[string]string{interruptStartEnv: signal + " limit.log"},
+			})
+
+			if run.code != 1 || strings.Contains(run.output, "part of the output was lost") {
+				t.Errorf("exit %d, want 1 and no lost output:\n%s", run.code, run.output)
+			}
+		})
+	}
+}
+
+// TestLiveScript_tostop covers a terminal that stops background writers, which
+// is what the filter and the cleanup of the spam check are to it.
+func TestLiveScript_tostop(t *testing.T) {
+	for silent, want := range map[string]string{"": "cleanup: confirmed", "spam-finish": "spam-finish ended without its result line"} {
+		t.Run("silent: "+silent, func(t *testing.T) {
+			run := runLiveScript(t, scriptCase{
+				args:    []string{"spam"},
+				command: `stty tostop < /dev/tty && exec ../../bin/live-checks "$@" > /dev/tty 2>&1`,
+				typed:   fakeLiveDomain + "\n",
+				env:     map[string]string{"SILENT_MODE": silent},
+			})
+
+			if !strings.Contains(run.terminal, want) {
+				t.Errorf("exit %d, the terminal lacks %q:\n%s", run.code, want, run.terminal)
 			}
 		})
 	}
