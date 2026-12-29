@@ -14,8 +14,8 @@ A [Terraform](https://www.terraform.io) provider for
 forwarders, pointers, and spam settings through the MXroute REST API
 (`api.mxroute.com`).
 
-> **Status: early development.** The scaffold is in place; resources are being
-> added. Not yet published to the Terraform Registry.
+> **Status: stable (1.x).** Targets MXroute API 1.x. Published on the Terraform
+> and OpenTofu registries as `harleypig/mxroute`.
 
 ## Why
 
