@@ -45,6 +45,8 @@ NOTES:
 * The provider has been reviewed against the MXroute API spec as served on
   2026-12-28. Spec changes that MXroute's changelog does not yet show as live
   are not implemented; `api/EXCLUSIONS.md` in the repository lists them.
+* The documentation now covers OpenTofu 1.11 or newer alongside Terraform. The
+  quick-start guide has a new section, *Using OpenTofu*.
 
 ## 1.1.1
 

@@ -14,9 +14,9 @@ Accounts][mx-accounts], [Email Forwarders][mx-forwarders], and [Expert Spam
 Filtering][mx-esf] guides, as Terraform.
 
 New to the provider? Start with the [Quick Start](quick-start.md) — it
-configures the provider (installed from the Terraform Registry) and stands up
-a first domain. The examples below assume that provider configuration and a
-managed domain (`mxroute_domain.primary`).
+configures the provider (installed from the Terraform or OpenTofu registry)
+and stands up a first domain. The examples below assume that provider
+configuration and a managed domain (`mxroute_domain.primary`).
 
 As always, this provider manages the **MXroute account side** through the API;
 DNS records (MX / SPF / DKIM / DMARC) are set at your DNS provider — see the

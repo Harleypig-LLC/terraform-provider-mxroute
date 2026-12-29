@@ -21,8 +21,9 @@ gets mail *provisioned* on MXroute; DNS is what makes it *deliver*.
 
 ## Prerequisites
 
-- **Terraform >= 1.11.** Mailbox passwords use write-only arguments, which
-  Terraform added in 1.11.
+- **Terraform >= 1.11 or OpenTofu >= 1.11.** Mailbox passwords use write-only
+  arguments, which both tools added in 1.11. For OpenTofu, also read [Using
+  OpenTofu](#using-opentofu) below.
 - **An MXroute account and API key.** The provider authenticates with your
   server hostname, DirectAdmin username, and API key. Export them so the
   provider (and this guide's commands) can read them:
@@ -33,11 +34,24 @@ gets mail *provisioned* on MXroute; DNS is what makes it *deliver*.
   export MXROUTE_API_KEY="…"   # keep this out of shell history / files
   ```
 
+## Using OpenTofu
+
+The configuration in this guide is the same for [OpenTofu][tofu] 1.11 or
+newer. Version 1.11 is the first with [write-only attributes][tofu-wo], which
+the mailbox password needs. Two things differ:
+
+- **Commands.** Run `tofu` wherever this guide says `terraform`.
+- **Registry.** Keep the `source` line as shown. OpenTofu looks it up on its
+  own registry, `registry.opentofu.org`, where the provider is also published.
+
+To move an existing Terraform setup to OpenTofu, follow OpenTofu's [migration
+guide][tofu-migrate]. It starts with backing up your state.
+
 ## 1. Configure the provider
 
-The provider is published to the [Terraform Registry][reg], so `terraform
-init` installs it automatically from the version constraint in your
-configuration.
+The provider is published to the [Terraform Registry][reg] and the [OpenTofu
+Registry][tofu-reg], so `terraform init` (or `tofu init`) installs it
+automatically from the version constraint in your configuration.
 
 ```hcl
 terraform {
@@ -123,7 +137,7 @@ resource "mxroute_forwarder" "postmaster" {
 ## 5. Initialize and apply
 
 ```sh
-terraform init     # installs the provider from the Registry
+terraform init     # installs the provider from the registry
 terraform plan     # review what will be created
 terraform apply
 ```
@@ -164,3 +178,7 @@ white-lists](email-management.md#spam-filtering), domain pointers
 [mx-quick]: https://docs.mxroute.com/docs/quick-setup.html
 [reg]: https://registry.terraform.io/providers/harleypig/mxroute/latest
 [rfc2142]: https://www.rfc-editor.org/rfc/rfc2142
+[tofu]: https://opentofu.org
+[tofu-migrate]: https://opentofu.org/docs/intro/migration/migration-guide/
+[tofu-reg]: https://search.opentofu.org/provider/harleypig/mxroute/latest
+[tofu-wo]: https://opentofu.org/docs/language/ephemerality/write-only-attributes/
