@@ -2,6 +2,15 @@
 
 Compatibility: targets MXroute API 1.x.
 
+SECURITY:
+
+* provider: redirects are no longer followed. Previously, if the API address,
+  or a proxy in front of it, answered with a redirect, the provider sent your
+  MXroute server name, username and API key on to the address it named, even
+  on another host. Such a response is now an error that gives the HTTP status
+  and says the redirect was not followed. The MXroute API does not document
+  any redirects, so normal use is not affected.
+
 ENHANCEMENTS:
 
 * resource/mxroute_domain: creating or destroying several domains in one run
