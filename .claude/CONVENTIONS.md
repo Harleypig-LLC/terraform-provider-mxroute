@@ -38,22 +38,17 @@ against this API. The spec also lets the field be null, and the provider
 reports a null as `false`; see *Response fields that may be null* in
 [`api/EXCLUSIONS.md`](../api/EXCLUSIONS.md).
 
-**Known limitation — `email_account.limit` is read-only.** Confirmed live: the
-API does **not** reliably honor a user-set `limit`. It **ignores** the value
-at create (a new mailbox is always the `9600` default, which is also the max),
-**rejects** a change sent without a password (HTTP 400), and even a change
-sent **with** a password rotation is applied only **intermittently** — the
-same path returned the requested `5000` twice, then the `9600` default. Rather
-than ship a settable attribute whose `apply` randomly fails, the provider
-exposes `limit` **read-only** (dropped from the create/update bodies; the
-server value is read back). `quota` has none of these quirks. Don't re-attempt
-making `limit` settable unless MXroute fixes the write behaviour. TODO: file
-an MXroute bug report for the unreliable/undocumented `limit` writes (see the
-`limit` comment in `email_account_resource.go`). The spec as of 2026-12-06
-now documents that an omitted `limit` stays unchanged on PATCH, which hints at
-a server-side rework; a live re-test of `limit` writes is still owed (#92 -
-live-account checks from the spec sync), and the attribute stays read-only
-until one passes.
+**Known limitation — `email_account.limit` is read-only.** The API accepts a
+`limit` write and silently ignores it: at create, and on every update, with or
+without a new password, it answers with success and the mailbox still reads
+back the `9600` default, which is also the maximum (live re-test of
+2026-12-29, 0 of 7 writes held; #92 - live-account checks from the spec sync).
+Rather than ship a settable attribute that never takes effect, the provider
+exposes `limit` **read-only** (left out of the create/update bodies; the
+server value is read back). `quota` does not have this problem. Don't
+re-attempt making `limit` settable unless MXroute fixes the write behaviour.
+TODO: file an MXroute bug report for the silently ignored `limit` writes (see
+the `limit` comment in `email_account_resource.go`).
 
 **Known limitation — spam writes 500.** Confirmed live (2026-07-08 and the v1
 run): every spam **write** — `mxroute_spam_settings` (PATCH `high_score`), and
@@ -104,7 +99,10 @@ Otherwise:
 
 - **A release entry shows it as live** → update the affected
   resources/schemas and `API-MAPPING.md`.
-- **No release entry does** → leave it out of the provider and record it in
+- **No release entry does, but the live API is seen to enforce it** → it may
+  be merged the same way, provided the evidence is recorded where the work is
+  tracked: the live run's record, on the issue.
+- **Neither** → leave it out of the provider and record it in
   `api/EXCLUSIONS.md`, with the reason. Once an excluded change is in the
   code, **remove** its entry; never mark it as moved.
 
@@ -117,8 +115,10 @@ release pages at the start of API-facing work, whatever the check returns, in
 sync included, and on every drift found outside a status report. An excluded
 change is already in the snapshot, so MXroute can release it without the check
 showing anything. When a release entry now shows an excluded change as live,
-bring the change into the provider and remove its entry from the list. If the
-changelog cannot be read, decide nothing and say so.
+bring the change into the provider and remove its entry from the list. An
+excluded change that the live API is seen to enforce may be brought in without
+a release entry, on the same recorded evidence, and its entry is removed the
+same way. If the changelog cannot be read, decide nothing from it and say so.
 
 **Every repo status report runs this check.** It is the integrity guard this
 repo adds to the `repo-status` skill: whenever a status of this repo is

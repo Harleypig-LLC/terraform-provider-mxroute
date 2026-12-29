@@ -79,7 +79,9 @@ A status report never does it, even when it finds drift.
 3. **A release entry shows it as live:** update the provider, and
    [`../API-MAPPING.md`](../API-MAPPING.md) if the mapping changes.
 4. **No release entry shows it as live:** leave it out of the provider and
-   record it in [`EXCLUSIONS.md`](EXCLUSIONS.md).
+   record it in [`EXCLUSIONS.md`](EXCLUSIONS.md). The exception is a change the
+   live API is seen to enforce, with the evidence recorded on the issue that
+   tracks the work: it may be merged as in step 3.
 5. Check the entries already in `EXCLUSIONS.md` against the changelog too.
    Those changes are already in the snapshot, so they no longer show up in
    the diff. When one is merged into the provider, remove its entry.
