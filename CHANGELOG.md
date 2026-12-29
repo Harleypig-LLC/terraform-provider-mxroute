@@ -55,6 +55,9 @@ NOTES:
   are not implemented; `api/EXCLUSIONS.md` in the repository lists them. The
   64-byte mailbox password limit is an exception: the changelog does not
   mention it, but the live API was seen to enforce it on 2026-12-29.
+* resource/mxroute_email_account: `limit` stays read-only. In a live re-test on
+  2026-12-29 the MXroute API accepted every attempt to set it and ignored them
+  all, so the attribute's description now says so.
 
 ## 1.1.1
 

@@ -38,22 +38,17 @@ against this API. The spec also lets the field be null, and the provider
 reports a null as `false`; see *Response fields that may be null* in
 [`api/EXCLUSIONS.md`](../api/EXCLUSIONS.md).
 
-**Known limitation — `email_account.limit` is read-only.** Confirmed live: the
-API does **not** reliably honor a user-set `limit`. It **ignores** the value
-at create (a new mailbox is always the `9600` default, which is also the max),
-**rejects** a change sent without a password (HTTP 400), and even a change
-sent **with** a password rotation is applied only **intermittently** — the
-same path returned the requested `5000` twice, then the `9600` default. Rather
-than ship a settable attribute whose `apply` randomly fails, the provider
-exposes `limit` **read-only** (dropped from the create/update bodies; the
-server value is read back). `quota` has none of these quirks. Don't re-attempt
-making `limit` settable unless MXroute fixes the write behaviour. TODO: file
-an MXroute bug report for the unreliable/undocumented `limit` writes (see the
-`limit` comment in `email_account_resource.go`). The spec as of 2026-12-06
-now documents that an omitted `limit` stays unchanged on PATCH, which hints at
-a server-side rework; a live re-test of `limit` writes is still owed (#92 -
-live-account checks from the spec sync), and the attribute stays read-only
-until one passes.
+**Known limitation — `email_account.limit` is read-only.** The API accepts a
+`limit` write and silently ignores it: at create, and on every update, with or
+without a new password, it answers with success and the mailbox still reads
+back the `9600` default, which is also the maximum (live re-test of
+2026-12-29, 0 of 7 writes held; #92 - live-account checks from the spec sync).
+Rather than ship a settable attribute that never takes effect, the provider
+exposes `limit` **read-only** (left out of the create/update bodies; the
+server value is read back). `quota` does not have this problem. Don't
+re-attempt making `limit` settable unless MXroute fixes the write behaviour.
+TODO: file an MXroute bug report for the silently ignored `limit` writes (see
+the `limit` comment in `email_account_resource.go`).
 
 **Known limitation — spam writes 500.** Confirmed live (2026-07-08 and the v1
 run): every spam **write** — `mxroute_spam_settings` (PATCH `high_score`), and

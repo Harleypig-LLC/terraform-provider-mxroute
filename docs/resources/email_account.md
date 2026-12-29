@@ -50,7 +50,7 @@ resource "mxroute_email_account" "example" {
 
 - `email` (String) The full email address (`username@domain`).
 - `id` (String) Resource identifier — `domain/username`.
-- `limit` (Number) Daily outbound send limit, as reported by the server. **Read-only:** the MXroute API does not reliably honor a user-set limit — it ignores the value at create and applies an update only intermittently — so the provider reports this value but cannot set it. New mailboxes start at the `9600` default (also the maximum).
+- `limit` (Number) Daily outbound send limit, as reported by the server. **Read-only:** the MXroute API accepts a user-set limit but ignores it, at create and on update, so the provider reports this value but cannot set it. New mailboxes start at the `9600` default (also the maximum).
 - `sent` (Number) Number of messages sent in the current window.
 - `suspended` (Boolean) Whether the mailbox is suspended.
 - `usage` (Number) Current mailbox storage usage in megabytes.

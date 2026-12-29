@@ -103,22 +103,16 @@ func (r *EmailAccountResource) Schema(ctx context.Context, req resource.SchemaRe
 					int64planmodifier.UseStateForUnknown(),
 				},
 			},
-			// `limit` is exposed READ-ONLY because the MXroute API does not
-			// reliably honor a user-set value (all confirmed live): it ignores
-			// `limit` at create (a new mailbox is always the 9600 default, which
-			// is also the maximum), rejects a change sent without a password
-			// (HTTP 400 password-validation), and even a change sent WITH a
-			// password rotation is applied only intermittently — the same path
-			// returned the requested 5000 twice, then the 9600 default. Rather
-			// than ship a settable attribute whose apply randomly fails, the
-			// provider reports the server's value but never writes it (it is
-			// dropped from the create/update bodies). This contradicts the
-			// OpenAPI spec, which declares `limit` a plain settable field
-			// (default/max 9600). TODO: file an MXroute bug report for the
-			// unreliable/undocumented `limit` write behavior; revisit making it
-			// settable if MXroute fixes it.
+			// `limit` is exposed READ-ONLY because the MXroute API silently
+			// ignores a user-set value: a create or an update, with or without a
+			// new password, succeeds, and the mailbox still reads back the 9600
+			// default, which is also the maximum (confirmed live, 2026-12-29).
+			// The provider reports the server's value but never writes it. The
+			// OpenAPI spec disagrees: it declares `limit` a plain settable field.
+			// TODO: file an MXroute bug report for the ignored `limit` writes;
+			// revisit making it settable if MXroute fixes them.
 			"limit": schema.Int64Attribute{
-				MarkdownDescription: "Daily outbound send limit, as reported by the server. **Read-only:** the MXroute API does not reliably honor a user-set limit — it ignores the value at create and applies an update only intermittently — so the provider reports this value but cannot set it. New mailboxes start at the `9600` default (also the maximum).",
+				MarkdownDescription: "Daily outbound send limit, as reported by the server. **Read-only:** the MXroute API accepts a user-set limit but ignores it, at create and on update, so the provider reports this value but cannot set it. New mailboxes start at the `9600` default (also the maximum).",
 				Computed:            true,
 				PlanModifiers: []planmodifier.Int64{
 					int64planmodifier.UseStateForUnknown(),
