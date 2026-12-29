@@ -10,18 +10,24 @@ set -euo pipefail
 
 usage() {
   cat << 'USAGE'
-Usage: live-checks <spam|limit|cooldown|password|all>
+Usage: live-checks [--no-dns] [--confirm DOMAIN] <check>
        live-checks -h | --help
 
 Run one check, or all four, against the live MXroute account. Every check
 adds real domains or mailboxes under the test domain, removes them again, and
 prints a plain-text record ending in a VERDICT line.
 
+This is a manual tool. It refuses to run where something else may have started
+it: in CI (CI or GITHUB_ACTIONS is set), in a pre-commit hook (PRE_COMMIT is
+set), or in a git hook or alias (GIT_EXEC_PATH is set). No option lifts that.
+
 The record is also saved to a file, named at the start and the end of the run,
 so there is no need to pipe the output. Credentials and the account's other
 domains are masked in it. Read it through before pasting it into an issue all
 the same: IP addresses are not masked, and a username that is the start of a
-public name is masked inside that name too, which shows its outline.
+public name is masked inside that name too, which shows its outline. A message
+about a DNS record to add or remove by hand names it in full, with the
+account's verification name.
 
 Checks:
   spam      run the three spam-write acceptance tests with their
@@ -32,16 +38,34 @@ Checks:
             without a password and five times with one, reading the limit back
             after every write
   cooldown  add, then remove, five domains at once and record the headers and
-            body of the HTTP 429 responses
+            body of the HTTP 429 responses: the test domain and four names
+            under it, cd1.<test domain> to cd4.<test domain>
   password  create mailboxes with passwords of 64, 65 and 72 bytes
   all       spam, limit, password, then cooldown
+
+Options:
+  --confirm DOMAIN  confirm the run here instead of at a terminal, for a run
+                    in a session that has none. DOMAIN must equal
+                    MXROUTE_TEST_DOMAIN. Write the name out; never fill it in
+                    from the variable.
+  --no-dns          leave DNS alone. The ownership TXT record of every name
+                    the check adds must already exist. A name without one is
+                    refused with HTTP 422; the cooldown check still works with
+                    the test domain alone.
 
 Environment:
   MXROUTE_SERVER, MXROUTE_USERNAME, MXROUTE_API_KEY
                           credentials (required, never printed)
-  MXROUTE_TEST_DOMAIN     an e2e-<run>.harleydev.com name (required). <run> is
-                          a label of your choice: lowercase letters, digits
-                          and hyphens, not starting or ending with a hyphen.
+  MXROUTE_TEST_DOMAIN     an e2e-<run>.harleydev.com name. <run> is a label of
+                          your choice: lowercase letters, digits and hyphens,
+                          not starting or ending with a hyphen. When it is not
+                          set, the script proposes a new random name, which is
+                          the safe choice; --confirm needs it set.
+  LIVE_CHECKS_DNS_COMMAND
+                          the command that manages DNS, called as linode-cli
+                          is. It may have arguments of its own, split at white
+                          space; no shell reads it, so quotes do not group. It
+                          must not ask for input. (default: linode-cli)
   TF_ACC_TERRAFORM_PATH   the binary for the spam check: a real Terraform,
                           1.11 or newer, or OpenTofu; not a docker wrapper.
                           To set one up, see .claude/CONVENTIONS.md, "A real
@@ -51,12 +75,28 @@ Environment:
                           the binary is OpenTofu, which needs it, the check
                           uses registry.opentofu.org.
 
+DNS:
+  MXroute adds a domain only if its ownership TXT record is in DNS. Before the
+  first check, the script reads the record it needs from the API, creates one
+  for every name the checks add, and waits until every nameserver of the zone
+  serves them all, which takes a minute or more. After the last check it
+  removes them. It removes only the records it created, by their IDs, and
+  refuses a name that already has such a record.
+
+  The DNS command gets these arguments, and must answer with JSON on stdout:
+    domains list --all-rows --json
+    domains records-list ZONE_ID --all-rows --json
+    domains records-create ZONE_ID --type TXT --name NAME --target VALUE
+        --ttl_sec 300 --json
+    domains records-delete ZONE_ID RECORD_ID
+  It does not get the MXroute credentials. Its messages are never shown,
+  because they may hold a credential of its own.
+
+  Use a new test domain for every run. Where the zone has a wildcard record, a
+  name that is looked up while it has no TXT record gets the wildcard's
+  answer, and resolvers may keep that for a day.
+
 Before running:
-  - The test domain needs its MXroute ownership TXT record in DNS.
-  - The cooldown check uses the test domain and four names under it,
-    cd1.<test domain> to cd4.<test domain>. A name without its own TXT record
-    may be refused with HTTP 422; the check is written to work with the test
-    domain alone.
   - Nothing may exist on the account at or under the test domain. Cleanup
     removes everything there, so a check refuses to start if it finds
     anything.
@@ -66,12 +106,12 @@ contacts the account. Ctrl-C stops a check and still runs its cleanup; wait
 for that to finish. A key pressed in the instant the spam cleanup starts may
 be missed, so if the next check starts, press it again. Do not leave a run
 paused with Ctrl-Z: that can pause the cleanup too. Resume it with `fg`.
-The script refuses to run when CI is set.
 
 Exit codes:
   0  every check reached a verdict and cleaned up
-  1  a check reached no verdict, was interrupted, or could not confirm its
-     cleanup, or part of the output was lost
+  1  a check reached no verdict, the DNS records could not be set up, the run
+     was interrupted, a cleanup could not be confirmed, or part of the output
+     was lost
   2  refused, before anything contacted the account
 USAGE
 }
@@ -116,7 +156,7 @@ live_mode() {
   local -a codes
 
   MXROUTE_LIVE_CHECK=$1 MXROUTE_LIVE_CHECK_CONFIRMED=$confirmed \
-    MXROUTE_LIVE_CHECK_DIR=$work \
+    MXROUTE_LIVE_CHECK_DIR=$work MXROUTE_LIVE_CHECK_LIST=${checks[*]} \
     "$work/live.test" -test.run '^TestLiveCheck$' 2>&1 \
     | filter "$work/$1.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
 
@@ -181,22 +221,22 @@ note_interrupts() {
 }
 
 #-----------------------------------------------------------------------------
-finish_spam() {
-  live_mode spam-finish 'VERDICT: ' && ((! output_lost))
+cleanup_mode() {
+  live_mode "$1" "$2" && ((! output_lost))
 }
 
 #-----------------------------------------------------------------------------
-# Run finish_spam where no second Ctrl-C or Ctrl-\ can stop it: in a process
+# Run cleanup_mode where no second Ctrl-C or Ctrl-\ can stop it: in a process
 # group of its own, for the reason given at filter. The signals are ignored
 # before the fork, because a subshell starts with trapped signals back at their
 # default action.
-finish_spam_apart() {
+cleanup_apart() {
   local job status
 
   trap '' INT QUIT TERM HUP
 
   set -m
-  finish_spam &
+  cleanup_mode "$1" "$2" &
   job=$!
   set +m
 
@@ -232,35 +272,100 @@ run_check() {
 
   # Terraform normally destroys what the tests add; this covers a failed
   # destroy and an interrupted run.
-  finish_spam_apart
+  cleanup_apart spam-finish 'VERDICT: '
 }
 
 #-----------------------------------------------------------------------------
-if (($# != 1)); then
+usage_error() {
+  printf 'live-checks: %s\n\n' "$1" >&2
   usage >&2
   exit 2
-fi
+}
 
-case $1 in
-  -h | --help)
-    usage
-    exit 0
-    ;;
+#-----------------------------------------------------------------------------
+# Print a new name for a test domain. The Go guard checks it like any other.
+new_test_domain() {
+  local label
 
-  spam | limit | cooldown | password) checks=("$1") ;;
+  label=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n') || return
+
+  printf 'e2e-%s.harleydev.com' "$label"
+}
+
+#-----------------------------------------------------------------------------
+# Print to the person running this, not to the record: at the terminal, or on
+# stderr when --confirm took its place.
+tell() {
+  if [[ -n $confirm_option ]]; then
+    printf '%s\n' "$1" >&2 2> /dev/null || :
+  else
+    printf '%s\n' "$1" > /dev/tty || :
+  fi
+}
+
+#-----------------------------------------------------------------------------
+check=''
+confirm_option=''
+manage_dns=1
+
+while (($#)); do
+  case $1 in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+
+    --no-dns) manage_dns=0 ;;
+
+    --confirm)
+      [[ -n ${2:-} ]] || usage_error '--confirm needs the test domain'
+
+      confirm_option=$2
+      shift
+      ;;
+
+    -*) usage_error "unknown option: $1" ;;
+
+    *)
+      [[ -z $check ]] || usage_error 'more than one check given'
+
+      check=$1
+      ;;
+  esac
+
+  shift
+done
+
+case $check in
+  '') usage_error 'no check given' ;;
+
+  spam | limit | cooldown | password) checks=("$check") ;;
 
   all) checks=(spam limit password cooldown) ;;
 
-  *)
-    printf 'live-checks: unknown check: %s\n\n' "$1" >&2
-    usage >&2
-    exit 2
-    ;;
+  *) usage_error "unknown check: $check" ;;
 esac
 
-[[ -z ${CI:-} ]] || die 'CI is set; live checks are run by hand only'
+# Git sets GIT_EXEC_PATH for what it runs. It leaves GIT_DIR out in some hooks.
+for name in CI GITHUB_ACTIONS PRE_COMMIT GIT_EXEC_PATH; do
+  [[ -z ${!name:-} ]] || die "$name is set; live checks are run by hand only"
+done
 
-[[ -n ${MXROUTE_TEST_DOMAIN:-} ]] || die 'MXROUTE_TEST_DOMAIN is not set'
+if [[ -z ${MXROUTE_TEST_DOMAIN:-} ]]; then
+  ((manage_dns)) \
+    || die 'MXROUTE_TEST_DOMAIN is not set; --no-dns needs the name that has the TXT record'
+
+  MXROUTE_TEST_DOMAIN=$(new_test_domain) || die 'cannot make up a test domain'
+
+  [[ -z $confirm_option ]] \
+    || die "MXROUTE_TEST_DOMAIN is not set, and --confirm needs it; a new name to use for both: $MXROUTE_TEST_DOMAIN"
+
+  export MXROUTE_TEST_DOMAIN
+fi
+
+[[ -z $confirm_option || $confirm_option == "$MXROUTE_TEST_DOMAIN" ]] \
+  || die "not confirmed: --confirm does not name the test domain, $MXROUTE_TEST_DOMAIN"
+
 [[ -n ${MXROUTE_SERVER:-} ]] || die 'MXROUTE_SERVER is not set'
 [[ -n ${MXROUTE_USERNAME:-} ]] || die 'MXROUTE_USERNAME is not set'
 [[ -n ${MXROUTE_API_KEY:-} ]] || die 'MXROUTE_API_KEY is not set'
@@ -282,8 +387,8 @@ if [[ ${checks[0]} == spam ]]; then
     || die "$terraform does not run: its version command failed"
 fi
 
-{ : < /dev/tty; } 2> /dev/null \
-  || die 'no terminal to confirm at; live checks are run by hand only'
+[[ -n $confirm_option ]] || { : < /dev/tty; } 2> /dev/null \
+  || die 'no terminal to confirm at; live checks are run by hand only (see --confirm in --help)'
 
 repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) \
   || die 'cannot locate the repository root'
@@ -310,34 +415,56 @@ record=$work/record
 # The Go guard holds the only pattern for the test domain.
 live_mode guard 'guard: passed' || die 'refused; the reason is above'
 
-# The terminal itself, so that no pipe can answer.
-{
-  printf 'About to run against the LIVE MXroute account: %s\n' "${checks[*]}"
-  printf 'Type the test domain (%s) to continue: ' "$MXROUTE_TEST_DOMAIN"
-} > /dev/tty
+if [[ -n $confirm_option ]]; then
+  confirmed=$confirm_option
 
-read -r confirmed < /dev/tty || :
+else
+  # The terminal itself, so that no pipe can answer.
+  {
+    printf 'About to run against the LIVE MXroute account: %s\n' "${checks[*]}"
+    printf 'Type the test domain (%s) to continue: ' "$MXROUTE_TEST_DOMAIN"
+  } > /dev/tty
 
-[[ $confirmed == "$MXROUTE_TEST_DOMAIN" ]] || die 'not confirmed'
+  read -r confirmed < /dev/tty || :
+
+  [[ $confirmed == "$MXROUTE_TEST_DOMAIN" ]] || die 'not confirmed'
+fi
 
 record=$(mktemp "${TMPDIR:-/tmp}/live-checks-record.XXXXXX") \
   || die 'cannot create the record file'
 
-printf 'Saving the record to %s\n' "$record" > /dev/tty || :
+tell "Saving the record to $record"
 
 # From here Ctrl-C is only noted, so that the cleanup after it still runs.
 note_interrupts
 
 exit_status=0
 
-for check in "${checks[@]}"; do
-  run_check "$check" || exit_status=1
+if ((manage_dns)); then
+  say ''
+  say "=== DNS: ownership TXT records for $MXROUTE_TEST_DOMAIN ==="
 
-  if ((interrupted)); then
-    exit_status=1
-    break
-  fi
-done
+  live_mode dns-setup 'dns: ready' || exit_status=1
+fi
+
+if ((! exit_status)); then
+  for check in "${checks[@]}"; do
+    ((! interrupted)) || break
+
+    run_check "$check" || exit_status=1
+  done
+fi
+
+# One set of records serves the whole run: a name whose record is removed and
+# made again may be looked up in between.
+if ((manage_dns)); then
+  say ''
+  say "=== DNS: cleanup for $MXROUTE_TEST_DOMAIN ==="
+
+  cleanup_apart dns-cleanup 'cleanup: DNS confirmed' || exit_status=1
+fi
+
+((! interrupted)) || exit_status=1
 
 if ((output_lost)); then
   exit_status=1

@@ -43,7 +43,7 @@ const (
 	liveCheckEnv = "MXROUTE_LIVE_CHECK"
 
 	// liveConfirmEnv repeats the test domain. bin/live-checks sets it once the
-	// maintainer has typed the name, so liveCheckEnv alone reaches nothing.
+	// name has been typed or given to --confirm, so liveCheckEnv alone reaches nothing.
 	liveConfirmEnv = "MXROUTE_LIVE_CHECK_CONFIRMED"
 
 	// liveDirEnv names the script's work directory, through which its separate
@@ -54,6 +54,10 @@ const (
 	// output: the log of one run, and the record of them all.
 	liveLogEnv    = "MXROUTE_LIVE_CHECK_LOG"
 	liveRecordEnv = "MXROUTE_LIVE_CHECK_RECORD"
+
+	// liveListEnv lists the checks of the whole run, for the DNS records they
+	// need.
+	liveListEnv = "MXROUTE_LIVE_CHECK_LIST"
 
 	// liveCheckSpam lifts the skip on the spam-write acceptance tests instead
 	// of selecting a check in this file.
@@ -66,8 +70,12 @@ type liveConfig struct {
 	domain, server, username, apiKey string
 }
 
+// automaticEnv lists the variables that show something other than a person
+// started the run: a CI service, pre-commit, or git, for a hook or an alias.
+var automaticEnv = []string{"CI", "GITHUB_ACTIONS", "PRE_COMMIT", "GIT_EXEC_PATH"}
+
 // liveCheckOffline applies every guard that needs no confirmation: it refuses
-// under CI, on a name that is not an ephemeral e2e one, and on a missing or
+// an automatic run, on a name that is not an ephemeral e2e one, and on a missing or
 // padded credential, which it names without its value.
 func liveCheckOffline(getenv func(string) string) (liveConfig, error) {
 	cfg := liveConfig{
@@ -77,8 +85,10 @@ func liveCheckOffline(getenv func(string) string) (liveConfig, error) {
 		apiKey:   getenv("MXROUTE_API_KEY"),
 	}
 
-	if getenv("CI") != "" {
-		return liveConfig{}, errors.New("CI is set; live checks are run by hand only")
+	for _, name := range automaticEnv {
+		if getenv(name) != "" {
+			return liveConfig{}, fmt.Errorf("%s is set; live checks are run by hand only", name)
+		}
 	}
 
 	// testDomainAllowed also passes a contributor's own domain. A live check
@@ -157,7 +167,8 @@ func TestLiveCheck(t *testing.T) {
 }
 
 // runLiveCheck runs one mode. "guard" is offline; "absent" and "spam-finish"
-// bracket the spam check, whose resources Terraform creates. Each mode ends a
+// bracket the spam check, whose resources Terraform creates, and "dns-setup"
+// and "dns-cleanup" bracket the whole run. Each mode ends a
 // successful run with a line the script waits for, because a test binary that
 // runs no test succeeds too.
 func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseURL string) error {
@@ -184,8 +195,13 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 
 	p := newLiveProbe(cfg, baseURL, out)
 	p.dir = getenv(liveDirEnv)
+	p.dns.command = execDNSCommand(getenv(liveDNSCommandEnv))
 
 	switch mode {
+	case "dns-setup":
+		err = p.setupDNS(ctx, p.checkedNames(getenv(liveListEnv)))
+	case "dns-cleanup":
+		err = p.cleanupDNS()
 	case "absent":
 		err = p.requireAbsent(ctx)
 		if err == nil {
@@ -435,6 +451,7 @@ type liveProbe struct {
 	sleep      func(context.Context, time.Duration) error
 
 	mask *masker
+	dns  liveDNS
 
 	// dir is the script's work directory, or empty.
 	dir string
@@ -462,6 +479,7 @@ func newLiveProbe(cfg liveConfig, baseURL string, out io.Writer) *liveProbe {
 		sleep:   liveSleep,
 		mask:    newMasker(cfg),
 		foreign: map[string]bool{},
+		dns:     liveDNS{nameservers: liveNameservers, txt: liveTXT},
 		httpClient: &http.Client{
 			// Go re-sends custom headers, X-API-Key included, to whatever
 			// host a redirect names.
@@ -575,8 +593,12 @@ func domainPath(name string, below ...string) string {
 }
 
 // inScope reports whether a request stays inside the test domain. Listing the
-// account's domains is the one read outside it.
+// account's domains and reading its verification key are the reads outside it.
 func (p *liveProbe) inScope(method, path string, body map[string]any) bool {
+	if path == verificationKeyPath {
+		return method == http.MethodGet
+	}
+
 	if path == "/domains" {
 		name, _ := body["domain"].(string)
 
@@ -649,6 +671,11 @@ func (p *liveProbe) do(ctx context.Context, method, path string, body map[string
 
 	// A body that is no envelope is left for String to show as it came.
 	_ = json.Unmarshal(raw, &env)
+
+	// The spec leaves open whether every endpoint uses the envelope.
+	if env.Success == nil && env.Data == nil {
+		env.Data = raw
+	}
 
 	return &liveResponse{
 		status:  resp.StatusCode,
@@ -1179,12 +1206,20 @@ func (p *liveProbe) tryPassword(ctx context.Context, length int) (string, error)
 ////////////////////////////////////////////////////////////////////////////////
 // Check: domain cooldown
 
-func (p *liveProbe) checkCooldown(ctx context.Context) error {
+// cooldownNames returns the test domain and the four names under it that the
+// cooldown check adds.
+func (p *liveProbe) cooldownNames() []string {
 	names := []string{p.cfg.domain}
 
 	for i := range 4 {
 		names = append(names, fmt.Sprintf("cd%d.%s", i+1, p.cfg.domain))
 	}
+
+	return names
+}
+
+func (p *liveProbe) checkCooldown(ctx context.Context) error {
+	names := p.cooldownNames()
 
 	p.printf("adding %d domains at once, then retrying each until it is answered", len(names))
 
