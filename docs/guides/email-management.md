@@ -31,7 +31,8 @@ storage quota ([MXroute: Email Accounts][mx-accounts]). The
 
 The **password is write-only**: Terraform never records it in state, so it
 must come from a sensitive variable, never a literal. `quota` is the storage
-limit in MB (omit for unlimited). The provider also reports `limit`, the
+limit in MB: `0` means unlimited, and if you omit it the mailbox gets the
+MXroute API's default of 1024 MB. The provider also reports `limit`, the
 mailbox's daily sending limit; it is read-only, so leave it out of your
 configuration. To rotate the password, set the new value and bump
 `password_wo_version`.
@@ -49,7 +50,7 @@ resource "mxroute_email_account" "alice" {
   password_wo         = var.alice_password
   password_wo_version = 1
 
-  quota = 5120 # MB; omit for unlimited
+  quota = 5120 # MB; 0 for unlimited, omit for the 1024 default
 }
 ```
 

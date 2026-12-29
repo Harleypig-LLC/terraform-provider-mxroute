@@ -60,7 +60,8 @@ NOTES:
   all, so the attribute's description now says so.
 * The documentation now covers OpenTofu 1.11 or newer alongside Terraform. The
   quick-start guide has a new section, *Using OpenTofu*, and its example now
-  asks for version 1.x of the provider.
+  asks for version 1.x of the provider. Both guides now say that a mailbox
+  with no `quota` gets 1024 MB, not unlimited storage; `0` is unlimited.
 
 ## 1.1.1
 

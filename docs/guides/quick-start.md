@@ -106,7 +106,7 @@ resource "mxroute_email_account" "alice" {
   password_wo         = var.alice_password
   password_wo_version = 1
 
-  quota = 5120 # MB; omit for unlimited
+  quota = 5120 # MB; 0 for unlimited, omit for the 1024 default
 }
 ```
 
