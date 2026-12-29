@@ -167,8 +167,9 @@ func TestLiveCheck(t *testing.T) {
 }
 
 // runLiveCheck runs one mode. "guard" is offline; "absent" and "spam-finish"
-// bracket the spam check, whose resources Terraform creates, and "dns-setup"
-// and "dns-cleanup" bracket the whole run. Each mode ends a
+// bracket the spam check, whose resources Terraform creates, "absent" and
+// "acceptance-finish" the acceptance check, and "dns-setup" and "dns-cleanup"
+// the whole run. Each mode ends a
 // successful run with a line the script waits for, because a test binary that
 // runs no test succeeds too.
 func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseURL string) error {
@@ -210,6 +211,8 @@ func runLiveCheck(mode string, getenv func(string) string, out io.Writer, baseUR
 		}
 	case "spam-finish":
 		err = p.finishSpam()
+	case "acceptance-finish":
+		err = p.finishAcceptance(getenv(liveContainerEnv), getenv(liveCLIEnv))
 	case "limit":
 		err = p.run(ctx, p.checkLimit)
 	case "password":

@@ -11,9 +11,10 @@ set -euo pipefail
 usage() {
   cat << 'USAGE'
 Usage: live-checks [--no-dns] [--confirm DOMAIN] <check>
+       live-checks [--no-dns] [--confirm DOMAIN] --cli TOOL:VERSION acceptance
        live-checks -h | --help
 
-Run one check, or all four, against the live MXroute account. Every check
+Run one check, or "all", against the live MXroute account. Every check
 adds real domains or mailboxes under the test domain, removes them again, and
 prints a plain-text record ending in a VERDICT line.
 
@@ -46,8 +47,17 @@ Checks:
             under it, cd1.<test domain> to cd4.<test domain>
   password  create mailboxes with passwords of 64, 65 and 72 bytes
   all       spam, limit, password, then cooldown
+  acceptance
+            run the whole acceptance suite in a throwaway container, with the
+            Terraform or OpenTofu release that --cli names. Not part of "all".
+            Its requests are not kept inside the test domain by the guard
+            either.
 
 Options:
+  --cli TOOL:VERSION
+                    for the acceptance check, which needs it: "terraform" or
+                    "tofu", and a release such as 1.12 (its newest patch) or
+                    1.12.3
   --confirm DOMAIN  confirm the run here instead of at a terminal, for a run
                     in a session that has none. DOMAIN must equal
                     MXROUTE_TEST_DOMAIN. Write the name out; never fill it in
@@ -79,6 +89,26 @@ Environment:
   TF_ACC_PROVIDER_HOST    passed on to the spam check. When it is not set and
                           the binary is OpenTofu, which needs it, the check
                           uses registry.opentofu.org.
+
+Container:
+  The acceptance check needs Docker, and no Terraform or OpenTofu on this
+  machine. Before it asks for confirmation, it builds a small image: the tool,
+  copied from its official image, on Alpine Linux. The suite is compiled here,
+  and the container gets that one program, read-only, and no other file.
+
+  The container gets the three credentials and the test domain by name, so
+  their values are in no command line. While it exists, anyone who may use
+  Docker here can read them from it. It gets no other variable of yours, so
+  the tests for resellers and for an unverified domain are skipped, as the
+  spam-write tests are. The verdict lists what was skipped.
+
+  Below version 1.11 neither tool has write-only attributes. There the verdict
+  is REFUSED AS EXPECTED if the tests that send a mailbox password are refused
+  for that reason and nothing else fails.
+
+  The cleanup removes the container first. A killed script leaves it running:
+  stop it with "docker rm -f" and the name in the record. The image is kept, as
+  mxroute-live-checks:<tool>-<version>.
 
 DNS:
   MXroute adds a domain only if its ownership TXT record is in DNS. Before the
@@ -119,9 +149,9 @@ Never put a time limit on a run: a killed script cleans up nothing.
 
 Exit codes:
   0  every check reached a verdict and cleaned up
-  1  a check reached no verdict, the DNS records could not be set up, the run
-     was interrupted, a cleanup could not be confirmed, or part of the output
-     was lost
+  1  a check reached no verdict, the acceptance suite failed, the DNS records
+     could not be set up, the run was interrupted, a cleanup could not be
+     confirmed, or part of the output was lost
   2  refused, before anything contacted the account
 USAGE
 }
@@ -219,6 +249,90 @@ run_spam_tests() {
 }
 
 #-----------------------------------------------------------------------------
+# Run docker without the credentials, for what does not need them.
+docker_without_credentials() {
+  env -u MXROUTE_SERVER -u MXROUTE_USERNAME -u MXROUTE_API_KEY docker "$@"
+}
+
+#-----------------------------------------------------------------------------
+# Build the image for $cli_tool and $cli_version, and the suite that runs in it.
+prepare_container() {
+  local source binary title
+
+  case $cli_tool in
+    terraform)
+      title=Terraform
+      source=docker.io/hashicorp/terraform:$cli_version
+      binary=/bin/terraform
+      provider_host=registry.terraform.io
+      ;;
+
+    # OpenTofu supports its image only as a source to copy the binary from.
+    tofu)
+      title=OpenTofu
+      source=ghcr.io/opentofu/opentofu:$cli_version-minimal
+      binary=/usr/local/bin/tofu
+      provider_host=registry.opentofu.org
+      ;;
+  esac
+
+  # Without cgo the program needs no C library, which Alpine's differs in.
+  CGO_ENABLED=0 GOOS=linux \
+    go -C "$repo_root" test -c -o "$work/container.test" ./internal/provider \
+    || die 'cannot build the suite for the container'
+
+  # The test framework links every entry of its working directory into another,
+  # so that directory has to be an empty one.
+  cat > "$work/Dockerfile" << DOCKERFILE
+FROM $source AS cli
+FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+COPY --from=cli $binary /usr/local/bin/$cli_tool
+WORKDIR /suite
+DOCKERFILE
+
+  docker_without_credentials build --pull --iidfile "$work/image" \
+    --tag "mxroute-live-checks:$cli_tool-$cli_version" - < "$work/Dockerfile" >&2 \
+    || die "cannot build an image with $title $cli_version; is Docker running, and does that release exist?"
+
+  # The image is run by its ID, which nothing can point elsewhere.
+  image=$(< "$work/image")
+
+  cli_found=$(
+    docker_without_credentials run --rm --network none "$image" "$cli_tool" version
+  ) || die "$title $cli_version does not run in its container"
+
+  cli_found=${cli_found%%$'\n'*}
+
+  [[ $cli_found == "$title v$cli_version" || $cli_found == "$title v$cli_version".* ]] \
+    || die "asked for $title $cli_version, but the image has: $cli_found"
+
+  container=live-checks-${work##*[./]}
+
+  # For the cleanup.
+  export MXROUTE_LIVE_CHECK_CLI=$cli_found MXROUTE_LIVE_CHECK_CONTAINER=$container
+}
+
+#-----------------------------------------------------------------------------
+# Run the acceptance suite in the container. Its result is read from the log.
+# The credentials are named here, never written out: a command line is public.
+run_acceptance_suite() {
+  say "Running the acceptance suite with $cli_found in the container $container, outside the request guard of the other checks."
+
+  local -a codes
+
+  docker run --rm --init --name "$container" --user "$(id -u):$(id -g)" \
+    --env MXROUTE_SERVER --env MXROUTE_USERNAME --env MXROUTE_API_KEY \
+    --env MXROUTE_TEST_DOMAIN --env HOME=/tmp --env TF_ACC=1 \
+    --env "TF_ACC_TERRAFORM_PATH=/usr/local/bin/$cli_tool" \
+    --env "TF_ACC_PROVIDER_HOST=$provider_host" \
+    --volume "$work/container.test:/container.test:ro" \
+    "$image" /container.test -test.v -test.run '^TestAcc[A-Z]' 2>&1 \
+    | filter "$work/acceptance.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
+
+  ((! ${codes[1]:-1})) || output_lost=1
+}
+
+#-----------------------------------------------------------------------------
 # Note a signal instead of ending on it. A trapped signal keeps its default
 # action in the checks themselves.
 #
@@ -269,7 +383,7 @@ run_check() {
   say ''
   say "=== live check: $1 ($MXROUTE_TEST_DOMAIN) ==="
 
-  if [[ $1 != spam ]]; then
+  if [[ $1 != spam && $1 != acceptance ]]; then
     live_mode "$1" 'VERDICT: '
     return
   fi
@@ -278,11 +392,16 @@ run_check() {
 
   ((! interrupted)) || return 1
 
-  run_spam_tests
+  if [[ $1 == spam ]]; then
+    run_spam_tests
+
+  else
+    run_acceptance_suite
+  fi
 
   # Terraform normally destroys what the tests add; this covers a failed
   # destroy and an interrupted run.
-  cleanup_apart spam-finish 'VERDICT: '
+  cleanup_apart "$1-finish" 'VERDICT: '
 }
 
 #-----------------------------------------------------------------------------
@@ -316,6 +435,7 @@ tell() {
 #-----------------------------------------------------------------------------
 check=''
 confirm_option=''
+cli_option=''
 manage_dns=1
 
 while (($#)); do
@@ -334,6 +454,13 @@ while (($#)); do
       shift
       ;;
 
+    --cli)
+      [[ -n ${2:-} ]] || usage_error '--cli needs a tool and version'
+
+      cli_option=$2
+      shift
+      ;;
+
     -*) usage_error "unknown option: $1" ;;
 
     *)
@@ -349,12 +476,23 @@ done
 case $check in
   '') usage_error 'no check given' ;;
 
-  spam | limit | cooldown | password) checks=("$check") ;;
+  spam | limit | cooldown | password | acceptance) checks=("$check") ;;
 
   all) checks=(spam limit password cooldown) ;;
 
   *) usage_error "unknown check: $check" ;;
 esac
+
+if [[ $check == acceptance ]]; then
+  [[ $cli_option =~ ^(terraform|tofu):([0-9]+\.[0-9]+(\.[0-9]+)?)$ ]] \
+    || usage_error 'the acceptance check needs --cli terraform:VERSION or --cli tofu:VERSION, with a version such as 1.12 or 1.12.3'
+
+  cli_tool=${BASH_REMATCH[1]}
+  cli_version=${BASH_REMATCH[2]}
+
+elif [[ -n $cli_option ]]; then
+  usage_error '--cli goes with the acceptance check only'
+fi
 
 # Git sets GIT_EXEC_PATH for what it runs. It leaves GIT_DIR out in some hooks.
 for name in CI GITHUB_ACTIONS PRE_COMMIT GIT_EXEC_PATH; do
@@ -424,6 +562,8 @@ record=$work/record
 
 # The Go guard holds the only pattern for the test domain.
 live_mode guard 'guard: passed' || die 'refused; the reason is above'
+
+[[ $check != acceptance ]] || prepare_container
 
 if [[ -n $confirm_option ]]; then
   confirmed=$confirm_option

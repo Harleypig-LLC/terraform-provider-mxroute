@@ -11,6 +11,7 @@
 #   workflows/release.yml. workflows/lock.yml, a template file marked as
 #   managed elsewhere, stays on ubuntu-latest.
 # - the Terraform version in the download steps in .claude/CONVENTIONS.md.
+# - the Alpine image in bin/live-checks.
 #
 # Options reference:
 # https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference

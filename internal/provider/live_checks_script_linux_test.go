@@ -254,6 +254,11 @@ type scriptRun struct {
 
 	// dns holds the calls of the DNS command.
 	dns []string
+
+	// docker holds the calls of docker, dockerfile what it was given to build,
+	// and container the name of a container that is still there.
+	docker                []string
+	dockerfile, container string
 }
 
 // useZone has the fake look names up in the zone file, and refuse a domain
@@ -339,6 +344,7 @@ func scriptEnv(t *testing.T, tc scriptCase, dir, fakeAPI string) []string {
 		"other":     fmt.Sprintf(fakeTerraform, "OpenTofu v1.11.0"),
 		"broken":    "#!/bin/sh\nexit 1\n",
 
+		"docker":      fakeDocker,
 		"linode-cli":  fakeDNS,
 		"dns-wrapper": fakeDNSWrapper,
 		"zone":        emptyZone + tc.zone,
@@ -651,7 +657,8 @@ func runLiveScript(t *testing.T, tc scriptCase) scriptRun {
 		t.Errorf("the DNS zone holds (error %v):\n%s\nwant:\n%s", err, zone, want)
 	}
 
-	all := run.output + run.terminal + run.record
+	// A command line is public, so it counts as output.
+	all := run.output + run.terminal + run.record + strings.Join(run.docker, "\n") + run.dockerfile
 	assertNoSecrets(t, all)
 
 	if strings.Contains(all, fakeDNSToken) || strings.Contains(all, "newer version") {
@@ -689,6 +696,16 @@ func (r *scriptRun) readFiles(t *testing.T, dir string) {
 
 	if logged, err := os.ReadFile(filepath.Join(dir, "dns-calls")); err == nil {
 		r.dns = strings.Split(strings.TrimSpace(string(logged)), "\n")
+	}
+
+	if logged, err := os.ReadFile(filepath.Join(dir, "docker-calls")); err == nil {
+		r.docker = strings.Split(strings.TrimSpace(string(logged)), "\n")
+	}
+
+	for name, content := range map[string]*string{"dockerfile": &r.dockerfile, "container": &r.container} {
+		if text, err := os.ReadFile(filepath.Join(dir, name)); err == nil { // #nosec G304 -- in the test's own directory
+			*content = string(text)
+		}
 	}
 
 	left, err := filepath.Glob(filepath.Join(dir, "tmp", "*"))
@@ -1216,6 +1233,10 @@ func TestLiveScript_namesRealTests(t *testing.T) {
 	for name := range strings.Lines(string(listed)) {
 		existing[strings.TrimSpace(name)] = true
 	}
+
+	// The pattern of the acceptance check, a prefix rather than a name. Its
+	// verdict is inconclusive unless every test it matches has a result.
+	names = slices.DeleteFunc(names, func(name string) bool { return name == "TestAcc" })
 
 	want := map[string]bool{"TestLiveCheck": true}
 	for _, test := range spamWriteTests {
