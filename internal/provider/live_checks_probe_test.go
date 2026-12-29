@@ -101,7 +101,7 @@ func newFakeMXroute() *fakeMXroute {
 		conflict:    func(string) bool { return false },
 		unverified:  func(string) bool { return false },
 		storeLimit:  func(_, requested int64, _ bool) (int64, int) { return requested, http.StatusOK },
-		maxPassword: 72,
+		maxPassword: 64,
 	}
 }
 

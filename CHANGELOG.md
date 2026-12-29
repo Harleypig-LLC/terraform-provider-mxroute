@@ -23,6 +23,14 @@ ENHANCEMENTS:
 
 BUG FIXES:
 
+* resource/mxroute_email_account: `password_wo` is now limited to 64 bytes,
+  the most the MXroute API accepts, instead of 72. A configuration with a
+  mailbox password over 64 bytes now fails at plan time, where it used to
+  fail at apply with the API's error. This includes a longer password still
+  in the configuration of an existing mailbox: remove `password_wo`, or set a
+  shorter one and bump `password_wo_version`. The limit is in bytes, not
+  characters: an accented letter or an emoji counts as two to four. The
+  minimum is still 8 bytes.
 * provider: a request that is rate limited (HTTP 429) is now retried even when
   the response does not carry MXroute's own error code, for example when a
   proxy in front of the API answers with an empty response or an HTML page.
@@ -44,7 +52,12 @@ NOTES:
 
 * The provider has been reviewed against the MXroute API spec as served on
   2026-12-28. Spec changes that MXroute's changelog does not yet show as live
-  are not implemented; `api/EXCLUSIONS.md` in the repository lists them.
+  are not implemented; `api/EXCLUSIONS.md` in the repository lists them. The
+  64-byte mailbox password limit is an exception: the changelog does not
+  mention it, but the live API was seen to enforce it on 2026-12-29.
+* resource/mxroute_email_account: `limit` stays read-only. In a live re-test on
+  2026-12-29 the MXroute API accepted every attempt to set it and ignored them
+  all, so the attribute's description now says so.
 * The documentation now covers OpenTofu 1.11 or newer alongside Terraform. The
   quick-start guide has a new section, *Using OpenTofu*.
 

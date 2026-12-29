@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -78,18 +77,18 @@ func (r *EmailAccountResource) Schema(ctx context.Context, req resource.SchemaRe
 			"domain":   requiredReplaceString("The domain the mailbox belongs to (e.g. `example.com`). Changing this replaces the resource."),
 			"username": requiredReplaceString("The local part of the address (the name before the `@`). Changing this replaces the resource."),
 			"password_wo": schema.StringAttribute{
-				MarkdownDescription: "The mailbox password. This is a write-only attribute: it is sent to the API but never stored in Terraform state. **Required when creating** a mailbox; it may be omitted for a mailbox that already exists, in which case the password is left unchanged. To rotate the password on an existing mailbox, set the new value and bump `password_wo_version`. Must be 8 to 72 characters. The API also enforces the mail server's own complexity rules: use a mix of uppercase, lowercase, numbers, and special characters, or the request fails with a `VALIDATION_ERROR`.",
+				MarkdownDescription: "The mailbox password. This is a write-only attribute: it is sent to the API but never stored in Terraform state. **Required when creating** a mailbox; it may be omitted for a mailbox that already exists, in which case the password is left unchanged. To rotate the password on an existing mailbox, set the new value and bump `password_wo_version`. Must be 8 to 64 bytes long in UTF-8: an ASCII letter, digit or symbol is one byte, and any other character is two to four. The API also enforces the mail server's own complexity rules: use a mix of uppercase, lowercase, numbers, and special characters, or the request fails with a `VALIDATION_ERROR`.",
 				Optional:            true,
 				WriteOnly:           true,
 				// ICEBOX: password complexity validator (uppercase / lowercase /
 				// digit / special) — mirror the server rule at plan time so users
 				// fail on plan, not apply. Deferred: the spec declares only a
-				// length of 8-72 (no pattern) and leaves complexity to "the
+				// length of 8-64 bytes (no pattern) and leaves complexity to "the
 				// selected mail server's character and strength requirements",
 				// so the policy varies by server and a client-side regex could
 				// reject passwords the API accepts.
 				Validators: []validator.String{
-					stringvalidator.LengthBetween(8, 72),
+					byteLengthValidator{minBytes: 8, maxBytes: 64},
 				},
 			},
 			"password_wo_version": schema.Int64Attribute{
@@ -104,22 +103,16 @@ func (r *EmailAccountResource) Schema(ctx context.Context, req resource.SchemaRe
 					int64planmodifier.UseStateForUnknown(),
 				},
 			},
-			// `limit` is exposed READ-ONLY because the MXroute API does not
-			// reliably honor a user-set value (all confirmed live): it ignores
-			// `limit` at create (a new mailbox is always the 9600 default, which
-			// is also the maximum), rejects a change sent without a password
-			// (HTTP 400 password-validation), and even a change sent WITH a
-			// password rotation is applied only intermittently — the same path
-			// returned the requested 5000 twice, then the 9600 default. Rather
-			// than ship a settable attribute whose apply randomly fails, the
-			// provider reports the server's value but never writes it (it is
-			// dropped from the create/update bodies). This contradicts the
-			// OpenAPI spec, which declares `limit` a plain settable field
-			// (default/max 9600). TODO: file an MXroute bug report for the
-			// unreliable/undocumented `limit` write behavior; revisit making it
-			// settable if MXroute fixes it.
+			// `limit` is exposed READ-ONLY because the MXroute API silently
+			// ignores a user-set value: a create or an update, with or without a
+			// new password, succeeds, and the mailbox still reads back the 9600
+			// default, which is also the maximum (confirmed live, 2026-12-29).
+			// The provider reports the server's value but never writes it. The
+			// OpenAPI spec disagrees: it declares `limit` a plain settable field.
+			// TODO: file an MXroute bug report for the ignored `limit` writes;
+			// revisit making it settable if MXroute fixes them.
 			"limit": schema.Int64Attribute{
-				MarkdownDescription: "Daily outbound send limit, as reported by the server. **Read-only:** the MXroute API does not reliably honor a user-set limit — it ignores the value at create and applies an update only intermittently — so the provider reports this value but cannot set it. New mailboxes start at the `9600` default (also the maximum).",
+				MarkdownDescription: "Daily outbound send limit, as reported by the server. **Read-only:** the MXroute API accepts a user-set limit but ignores it, at create and on update, so the provider reports this value but cannot set it. New mailboxes start at the `9600` default (also the maximum).",
 				Computed:            true,
 				PlanModifiers: []planmodifier.Int64{
 					int64planmodifier.UseStateForUnknown(),

@@ -7,8 +7,9 @@ The spec served at `api.mxroute.com` carries staging and unreleased material
 as well as what is in production, so a change appearing there does not show
 that it is live. A change is merged into the provider only when a release
 entry in the [MXroute changelog][changelog], or on one of the release pages
-its sidebar lists, shows it as live. Every other change that would affect the
-provider is listed below.
+its sidebar lists, shows it as live, or when the live API is seen to enforce it
+and the evidence is recorded on the issue that tracks the work. Every other
+change that would affect the provider is listed below.
 
 [`openapi.yaml`](openapi.yaml) is the last spec document reviewed, copied
 whole, so it contains everything listed here. How a review runs is in
@@ -72,24 +73,6 @@ incoming mail aliases only."
 - **Would bring it in:** a changelog release entry showing it as live. A live
   check would be needed as well, to see what the pointer list returns while a
   claim is pending.
-
-## Mailbox password maximum of 64 bytes
-
-**First seen:** 2026-12-28
-
-`password` on mailbox create and update changes from `maxLength: 72` to
-`maxLength: 64`, described on create as "DirectAdmin mailbox passwords must be
-8–64 bytes in UTF-8".
-
-- **Affects:** `password_wo` on `mxroute_email_account`, which is documented
-  and validated as 8 to 72 characters. If the API enforces the new limit, a
-  longer password passes `terraform plan` and is rejected on apply.
-- **Why excluded:** no changelog entry mentions password length. The spec has
-  also moved this limit recently: the 72 maximum first appeared in the
-  document reviewed on 2026-12-06.
-- **Would bring it in:** a changelog release entry showing it as live. A live
-  check would be needed as well, to confirm the limit and that it counts bytes
-  and not characters.
 
 ## Response fields that may be null
 
