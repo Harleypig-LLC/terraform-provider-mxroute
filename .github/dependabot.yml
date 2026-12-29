@@ -1,5 +1,19 @@
-# See GitHub's documentation for more information on this file:
-# https://docs.github.com/en/code-security/supply-chain-security/keeping-your-dependencies-updated-automatically/configuration-options-for-dependency-updates
+# Dependabot bumps every pin it can read. It does not read these, which are
+# checked by hand in a weekly review:
+#
+# - every rev in .pre-commit-config-fix.yaml: the pre-commit entry below reads
+#   .pre-commit-config.yaml only. When it bumps a hook that both files use,
+#   copy the new rev to the fix config in the same pull request.
+# - the Go version in go.mod and tools/go.mod: the gomod entries update
+#   required modules. The go line moves only if a module update needs it to.
+# - the Terraform and OpenTofu version matrices in workflows/test.yml.
+# - the runner image in each runs-on in workflows/test.yml and
+#   workflows/release.yml. workflows/lock.yml, a template file marked as
+#   managed elsewhere, stays on ubuntu-latest.
+# - the Terraform version in the download steps in .claude/CONVENTIONS.md.
+#
+# Options reference:
+# https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
 version: 2
 updates:
   # Maintain dependencies for Go modules
@@ -8,6 +22,8 @@ updates:
     schedule:
       # Check for updates to Go modules every weekday
       interval: "daily"
+    cooldown:
+      default-days: 7
     groups:
       # Group all terraform-plugin-(go|sdk|framework|testing) dependencies together
       "terraform-plugin":
@@ -17,6 +33,8 @@ updates:
     directory: "/tools"
     schedule:
       interval: "daily"
+    cooldown:
+      default-days: 7
   - package-ecosystem: "github-actions"
     directory: "/"
     groups:
@@ -28,3 +46,18 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: "Etc/UTC"
+    cooldown:
+      default-days: 7
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    groups:
+      "pre-commit":
+        patterns:
+          - "*" # One pull request, so the fix config is updated once
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Etc/UTC"
+    cooldown:
+      default-days: 7
