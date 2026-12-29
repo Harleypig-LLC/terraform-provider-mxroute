@@ -142,8 +142,8 @@ are in no command line, but whoever may use Docker on the machine can read them
 from the container while it exists.
 
 The verdict is `PASSES`, `FAILS`, or `INCONCLUSIVE`, and lists the tests that
-were skipped: those that write spam settings, need a reseller account, or need
-an unverified domain. Below 1.11 it is `REFUSED AS EXPECTED` when the tests
+were skipped. Only those that need a reseller account or an unverified domain
+may be; any other skip is `INCONCLUSIVE`. Below 1.11 it is `REFUSED AS EXPECTED` when the tests
 that send a mailbox password are refused for want of write-only attributes and
 nothing else fails. Only `PASSES` and `REFUSED AS EXPECTED` exit with 0.
 

@@ -58,10 +58,6 @@ const (
 	// liveListEnv lists the checks of the whole run, for the DNS records they
 	// need.
 	liveListEnv = "MXROUTE_LIVE_CHECK_LIST"
-
-	// liveCheckSpam lifts the skip on the spam-write acceptance tests instead
-	// of selecting a check in this file.
-	liveCheckSpam = "spam"
 )
 
 // liveConfig is the environment a live check runs with. The three credentials
@@ -131,23 +127,11 @@ func liveCheckConfirmed(getenv func(string) string) (liveConfig, error) {
 	return cfg, nil
 }
 
-// spamWriteGate reports whether the spam-write acceptance tests stay skipped.
-// Selecting the spam check lifts the skip, under the same guards as the rest.
-func spamWriteGate(getenv func(string) string) (skip bool, err error) {
-	if getenv(liveCheckEnv) != liveCheckSpam {
-		return true, nil
-	}
-
-	_, err = liveCheckConfirmed(getenv)
-
-	return false, err
-}
-
 // TestLiveCheck is the entry point bin/live-checks runs. It is off unless
 // liveCheckEnv names a check.
 func TestLiveCheck(t *testing.T) {
 	mode := os.Getenv(liveCheckEnv)
-	if mode == "" || mode == liveCheckSpam {
+	if mode == "" {
 		t.Skipf("%s selects no check here; run bin/live-checks", liveCheckEnv)
 	}
 

@@ -30,7 +30,8 @@ import (
 // up with Linux ioctls, hence the file name.
 
 // fakeGo stands in for the go command. The binary it "compiles" logs each
-// call, prints the spam tests' output from SPAM_LOG, and hands every other
+// call, prints the spam tests' output from SPAM_LOG when no mode is set, as the
+// spam tests are run without one, and hands every other
 // mode to this test binary: the filter as it is, a check through
 // TestLiveCheckOnFake.
 //
@@ -40,12 +41,13 @@ const fakeGo = `#!/usr/bin/env bash
 while (($#)); do [[ $1 == -o ]] && out=$2; shift; done
 cat > "$out" << 'STUB'
 #!/usr/bin/env bash
-[[ $MXROUTE_LIVE_CHECK == filter ]] && exec "$REAL" "$@"
-echo "$MXROUTE_LIVE_CHECK confirmed=$MXROUTE_LIVE_CHECK_CONFIRMED tf=${TF_ACC_TERRAFORM_PATH:-} acc=${TF_ACC:-} host=${TF_ACC_PROVIDER_HOST:-} log=${TF_LOG:-}${TF_ACC_LOG_PATH:-}." >> "$CALLS"
-[[ $MXROUTE_LIVE_CHECK == spam-finish ]] && grep SigIgn "/proc/$PPID/status" > "$DIR/ignored"
-[[ $MXROUTE_LIVE_CHECK == "${FAIL_MODE:-}" ]] && exit 1
-[[ $MXROUTE_LIVE_CHECK == "${SILENT_MODE:-}" ]] && exit 0
-[[ $MXROUTE_LIVE_CHECK == spam ]] || exec "$REAL" -test.run '^TestLiveCheckOnFake$'
+[[ ${MXROUTE_LIVE_CHECK:-} == filter ]] && exec "$REAL" "$@"
+mode=${MXROUTE_LIVE_CHECK:-spam}
+echo "$mode confirmed=${MXROUTE_LIVE_CHECK_CONFIRMED:-} tf=${TF_ACC_TERRAFORM_PATH:-} acc=${TF_ACC:-} host=${TF_ACC_PROVIDER_HOST:-} log=${TF_LOG:-}${TF_ACC_LOG_PATH:-}." >> "$CALLS"
+[[ $mode == spam-finish ]] && grep SigIgn "/proc/$PPID/status" > "$DIR/ignored"
+[[ $mode == "${FAIL_MODE:-}" ]] && exit 1
+[[ $mode == "${SILENT_MODE:-}" ]] && exit 0
+[[ $mode == spam ]] || exec "$REAL" -test.run '^TestLiveCheckOnFake$'
 echo "leak $MXROUTE_API_KEY $MXROUTE_USERNAME $MXROUTE_SERVER live.example on $MXROUTE_TEST_DOMAIN"
 if [[ -n ${INTERRUPT_SPAM:-} ]]; then
   mktemp -d "${TMPDIR:-/tmp}/plugin.XXXXXX" > /dev/null
@@ -903,15 +905,15 @@ func TestLiveScript_runsAll(t *testing.T) {
 	for _, call := range run.calls {
 		mode, rest, _ := strings.Cut(call, " ")
 
-		if isSpam := mode == liveCheckSpam; strings.Contains(rest, "acc=1") != isSpam {
+		if isSpam := mode == "spam"; strings.Contains(rest, "acc=1") != isSpam {
 			t.Errorf("TF_ACC must be set for the spam check alone: %s", call)
 		}
 
-		if mode == liveCheckSpam && !strings.HasSuffix(rest, "log=.") {
+		if mode == "spam" && !strings.HasSuffix(rest, "log=.") {
 			t.Errorf("Terraform logging, which is unmasked, stayed on: %s", call)
 		}
 
-		if confirmed := strings.Contains(rest, "confirmed="+fakeLiveDomain); confirmed == (mode == "guard") {
+		if confirmed := strings.Contains(rest, "confirmed="+fakeLiveDomain); confirmed == (mode == "guard" || mode == "spam") {
 			t.Errorf("confirmation passed on wrongly: %s", call)
 		}
 	}
@@ -951,7 +953,7 @@ func TestLiveScript_providerHost(t *testing.T) {
 				env:   map[string]string{"TF_ACC_TERRAFORM_PATH": "$DIR/" + tc.binary, "TF_ACC_PROVIDER_HOST": tc.set},
 			})
 
-			if call := run.call(t, liveCheckSpam); !strings.Contains(call, " host="+tc.want+" ") {
+			if call := run.call(t, "spam"); !strings.Contains(call, " host="+tc.want+" ") {
 				t.Errorf("call = %s, want host %q", call, tc.want)
 			}
 
@@ -1107,7 +1109,7 @@ func TestLiveScript_interruptBetweenForks(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			run := runLiveScript(t, scriptCase{
 				args: []string{"all"}, typed: fakeLiveDomain + "\n", signalAtFork: signal,
-				env: map[string]string{"FAIL_MODE": liveCheckSpam},
+				env: map[string]string{"FAIL_MODE": "spam"},
 			})
 
 			if want := []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}; run.code != 1 || !slices.Equal(run.modes(), want) {

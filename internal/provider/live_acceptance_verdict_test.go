@@ -9,9 +9,13 @@ func TestLiveAcceptanceVerdict(t *testing.T) {
 	t.Parallel()
 
 	const (
-		other = "TestAccDomainResource"
+		other    = "TestAccDomainResource"
+		spam     = "TestAccSpamSettingsResource"
+		reseller = "TestAccResellerUsersDataSource"
 
-		pass     = "--- PASS: " + writeOnlyTest + " (1s)\n--- PASS: " + other + " (1s)\n"
+		spamPass = "--- PASS: " + spam + " (1s)\n"
+		rest     = spamPass + "--- SKIP: " + reseller + " (0s)\n"
+		pass     = "--- PASS: " + writeOnlyTest + " (1s)\n--- PASS: " + other + " (1s)\n" + rest
 		conflict = "    Error: " + domainAddError + "\n    Taken (HTTP\n    409)\n--- FAIL: " + other + " (1s)\n"
 		refused  = "    Error: " + writeOnlyError + "\n    Only supported in 1.11 and later.\n"
 	)
@@ -21,9 +25,9 @@ func TestLiveAcceptanceVerdict(t *testing.T) {
 		wantErr        bool
 		foreign        bool
 	}{
-		"passes":       {"Terraform v1.11.4", pass, "PASSES with Terraform v1.11.4 - 2 passed, 0 failed", false, false},
+		"passes":       {"Terraform v1.11.4", pass, "PASSES with Terraform v1.11.4 - 3 passed, 0 failed, 1 skipped, 0 did not finish; skipped: " + reseller, false, false},
 		"next major":   {"OpenTofu v2.0.0", pass, "PASSES", false, false},
-		"names a skip": {"OpenTofu v1.13.0", strings.Replace(pass, "PASS: "+other, "SKIP: "+other, 1), "1 skipped, 0 did not finish; skipped: " + other, false, false},
+		"spam skipped": {"OpenTofu v1.13.0", strings.Replace(pass, "PASS: "+spam, "SKIP: "+spam, 1), "INCONCLUSIVE with OpenTofu v1.13.0", true, false},
 		"live skipped": {"OpenTofu v1.13.0", strings.Replace(pass, "PASS", "SKIP", 1), "INCONCLUSIVE", true, false},
 		"fails":        {"OpenTofu v1.13.0", strings.Replace(pass, "PASS", "FAIL", 1), "FAILS with OpenTofu v1.13.0", true, false},
 		"cut short":    {"OpenTofu v1.13.0", "--- PASS: " + writeOnlyTest + " (1s)\npanic: x\n", "no result from: " + other, true, false},
@@ -35,8 +39,11 @@ func TestLiveAcceptanceVerdict(t *testing.T) {
 		"fails below for another reason":  {"OpenTofu v1.10.10", strings.Replace(pass, "PASS", "FAIL", 1), "FAILS", true, false},
 		"refused below and another error": {"OpenTofu v1.10.10", refused + "Error: other\n" + strings.Replace(pass, "PASS", "FAIL", 1), "FAILS", true, false},
 
+		"refused below and spam skipped": {"OpenTofu v1.10.10", refused + strings.Replace(strings.Replace(pass, "PASS", "FAIL", 1), "PASS: "+spam, "SKIP: "+spam, 1), "INCONCLUSIVE", true, false},
+		"refused below and spam failed":  {"OpenTofu v1.10.10", refused + strings.Replace(strings.Replace(pass, "PASS", "FAIL", 1), spamPass, "    Error: Error applying spam settings\n--- FAIL: "+spam+" (1s)\n", 1), "FAILS", true, false},
+
 		"someone else's domain":    {"OpenTofu v1.13.0", conflict, "INCONCLUSIVE", true, true},
-		"the suite's own leftover": {"OpenTofu v1.13.0", "Error running post-test destroy, there may be\n    dangling resources\n--- FAIL: " + writeOnlyTest + " (1s)\n" + conflict, "FAILS", true, false},
+		"the suite's own leftover": {"OpenTofu v1.13.0", "Error running post-test destroy, there may be\n    dangling resources\n--- FAIL: " + writeOnlyTest + " (1s)\n" + conflict + rest, "FAILS", true, false},
 	}
 
 	for name, tc := range cases {
@@ -45,7 +52,7 @@ func TestLiveAcceptanceVerdict(t *testing.T) {
 
 			p, out := newFakeMXroute().probe(t)
 
-			err := p.acceptanceVerdict(tc.log, tc.cli, []string{writeOnlyTest, other})
+			err := p.acceptanceVerdict(tc.log, tc.cli, []string{writeOnlyTest, other, spam, reseller})
 			if (err != nil) != tc.wantErr {
 				t.Errorf("error = %v, want one: %v", err, tc.wantErr)
 			}

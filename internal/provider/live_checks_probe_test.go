@@ -395,39 +395,16 @@ func TestLiveCheckGuards(t *testing.T) {
 
 			defer server.Close()
 
-			// Each guard has to hold on the way into the API and into the
-			// spam-write tests alike.
-			var out bytes.Buffer
+			// The script runs the spam tests and the suite only after this mode.
+			err := runLiveCheck("absent", liveEnv(tc.changes), new(bytes.Buffer), server.URL)
 
-			env := liveEnv(tc.changes)
-			err := runLiveCheck("absent", env, &out, server.URL)
-
-			withSpam := func(key string) string {
-				if key == liveCheckEnv {
-					return liveCheckSpam
-				}
-
-				return env(key)
+			if tc.want == "" && err != nil {
+				t.Errorf("refused: %v", err)
 			}
 
-			skip, spamErr := spamWriteGate(withSpam)
-			if skip {
-				t.Error("the spam-write tests stayed skipped with the spam check selected")
-			}
-
-			for _, err := range []error{err, spamErr} {
-				if tc.want == "" {
-					if err != nil {
-						t.Errorf("refused: %v", err)
-					}
-
-					continue
-				}
-
+			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Errorf("error = %v, want one containing %q", err, tc.want)
-
-					continue
+					t.Fatalf("error = %v, want one containing %q", err, tc.want)
 				}
 
 				assertNoSecrets(t, err.Error())
@@ -458,17 +435,6 @@ func TestLiveCheckGuard_offline(t *testing.T) {
 
 	if len(fake.requests) > 0 {
 		t.Errorf("guard sent %v", fake.requests)
-	}
-}
-
-func TestSpamWriteGate_skipsByDefault(t *testing.T) {
-	t.Parallel()
-
-	for _, mode := range []string{"", "limit"} {
-		skip, err := spamWriteGate(liveEnv(map[string]string{liveCheckEnv: mode}))
-		if !skip || err != nil {
-			t.Errorf("%s=%q: skip = %v, err = %v; want a plain skip", liveCheckEnv, mode, skip, err)
-		}
 	}
 }
 

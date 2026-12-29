@@ -35,10 +35,9 @@ their cleanup cannot be confirmed. Take those lines out before you publish a
 record.
 
 Checks:
-  spam      run the three spam-write acceptance tests with their
-            known-limitation skip lifted. They go through Terraform and the
-            provider's own API client, not through the guard that keeps the
-            other checks' requests inside the test domain.
+  spam      run the three spam-write acceptance tests. They go through
+            Terraform and the provider's own API client, not through the guard
+            that keeps the other checks' requests inside the test domain.
   limit     create a mailbox with a send limit, then change the limit once
             without a password and five times with one, reading the limit back
             after every write
@@ -99,8 +98,8 @@ Container:
   The container gets the three credentials and the test domain by name, so
   their values are in no command line. While it exists, anyone who may use
   Docker here can read them from it. It gets no other variable of yours, so
-  the tests for resellers and for an unverified domain are skipped, as the
-  spam-write tests are. The verdict lists what was skipped.
+  the tests for resellers and for an unverified domain are skipped. The verdict
+  lists what was skipped, and is INCONCLUSIVE if anything else was.
 
   Below version 1.11 neither tool has write-only attributes. There the verdict
   is REFUSED AS EXPECTED if the tests that send a mailbox password are refused
@@ -241,7 +240,6 @@ run_spam_tests() {
   # script removes everything at its end.
   TF_ACC=1 TF_ACC_TERRAFORM_PATH=$terraform \
     TMPDIR=$work TF_ACC_TEMP_DIR=$work \
-    MXROUTE_LIVE_CHECK=spam MXROUTE_LIVE_CHECK_CONFIRMED=$confirmed \
     "$work/live.test" -test.v -test.run "$pattern" 2>&1 \
     | filter "$work/spam.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
 

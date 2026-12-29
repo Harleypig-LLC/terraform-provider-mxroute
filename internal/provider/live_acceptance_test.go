@@ -27,7 +27,7 @@ const (
 	liveContainerEnv = "MXROUTE_LIVE_CHECK_CONTAINER"
 
 	// writeOnlyTest creates a mailbox, so it needs the live account and a CLI
-	// that has write-only attributes. If it was skipped, no live test ran.
+	// that has write-only attributes.
 	writeOnlyTest = "TestAccEmailAccountResource"
 
 	// acceptancePattern matches the suite. bin/live-checks runs the same one.
@@ -40,6 +40,11 @@ const (
 	// danglingError is what the test framework says when a destroy failed.
 	danglingError = "there may be dangling resources"
 )
+
+// maySkipRE matches the tests that need what the container is not given: a
+// reseller account, or a domain that is not verified. Any other skip means that
+// the suite did not do its work.
+var maySkipRE = regexp.MustCompile(`^TestAcc(Reseller|DomainResource_unverified)`)
 
 var cliVersionRE = regexp.MustCompile(` v(\d+)\.(\d+)`)
 
@@ -142,7 +147,7 @@ func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
 
 	results, failures := parseSpamLog(log)
 
-	var failed, skipped, missing, unexplained []string
+	var failed, skipped, unduly, missing, unexplained []string
 
 	passed := 0
 
@@ -153,6 +158,10 @@ func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
 
 		case "SKIP":
 			skipped = append(skipped, name)
+
+			if !maySkipRE.MatchString(name) {
+				unduly = append(unduly, name)
+			}
 
 		case "FAIL":
 			failed = append(failed, name)
@@ -191,10 +200,10 @@ func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
 
 		return errors.New("the acceptance suite failed; read the errors above")
 
-	case slices.Contains(skipped, writeOnlyTest):
+	case len(unduly) > 0:
 		p.printVerdict("INCONCLUSIVE with %s - %s", cli, counts)
 
-		return errors.New("the live tests were skipped")
+		return fmt.Errorf("skipped, but should have run: %s", strings.Join(unduly, ", "))
 
 	case supported:
 		p.printVerdict("the suite PASSES with %s - %s", cli, counts)
