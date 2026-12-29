@@ -50,21 +50,6 @@ re-attempt making `limit` settable unless MXroute fixes the write behaviour.
 TODO: file an MXroute bug report for the silently ignored `limit` writes (see
 the `limit` comment in `email_account_resource.go`).
 
-**Known limitation — spam writes 500.** Confirmed live (2026-07-08 and the v1
-run): every spam **write** — `mxroute_spam_settings` (PATCH `high_score`), and
-`mxroute_spam_blacklist_entry` / `mxroute_spam_whitelist_entry` (POST `entry`)
-— fails `HTTP 500 "Failed to update spam settings/list"` on the test domain,
-while both spam **data sources** (the GETs) succeed. Provisioning a mailbox
-first does **not** help (the per-DirectAdmin-user SpamAssassin hypothesis is
-disproven). The write resources are implemented and correct against the spec,
-but their acceptance tests are **skipped** (`skipSpamWriteKnownLimitation`)
-until the API is fixed; the spam-list DELETE path-encoding stays unverified
-as a result. TODO: file an MXroute bug report for the spam-write 500s. The
-spec as of 2026-12-06 reworked the spam writes (updates serialized per
-account, new `409` / `503` responses, a declared `entry` pattern), so the 500s
-may be fixed; the skip stays until a live run says so (#92 - live-account
-checks from the spec sync).
-
 ### Tracking the API spec
 
 The official OpenAPI 3 document is served (unauthenticated) at

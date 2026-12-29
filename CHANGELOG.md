@@ -58,6 +58,12 @@ NOTES:
 * resource/mxroute_email_account: `limit` stays read-only. In a live re-test on
   2026-12-29 the MXroute API accepted every attempt to set it and ignored them
   all, so the attribute's description now says so.
+* resource/mxroute_spam_settings, resource/mxroute_spam_blacklist_entry,
+  resource/mxroute_spam_whitelist_entry: spam settings and list entries can
+  now be managed. The MXroute API used to answer every spam write with
+  `HTTP 500`, the known limitation noted under 1.0.0. In a live re-test on
+  2026-12-29 the writes worked, so that limitation no longer applies. The fix
+  is on MXroute's side: the resources themselves have not changed.
 * The documentation now covers OpenTofu 1.11 or newer alongside Terraform. The
   quick-start guide has a new section, *Using OpenTofu*, and its example now
   asks for version 1.x of the provider. Both guides now say that a mailbox
