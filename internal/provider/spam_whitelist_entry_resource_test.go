@@ -11,7 +11,9 @@ import (
 )
 
 // testAccCheckSpamWhitelistEntryDestroy confirms the entry is gone from the
-// domain's spam whitelist after the test.
+// domain's spam whitelist after the test. It cannot show that the entry's own
+// DELETE reached it: the resource takes a NOT_FOUND there as already gone, and
+// the parent domain is destroyed too.
 func testAccCheckSpamWhitelistEntryDestroy(t *testing.T, domain, entry string) resource.TestCheckFunc {
 	return func(_ *terraform.State) error {
 		return checkGoneInList(t, "/domains/"+domain+"/spam/whitelist", fmt.Sprintf("spam whitelist entry %q on domain %q", entry, domain), func(e *string) bool { return *e == entry })
@@ -19,8 +21,6 @@ func testAccCheckSpamWhitelistEntryDestroy(t *testing.T, domain, entry string) r
 }
 
 func TestAccSpamWhitelistEntryResource(t *testing.T) {
-	skipSpamWriteKnownLimitation(t)
-
 	domain := testAccTestDomain(t)
 	entry := "*@trusted.example"
 
