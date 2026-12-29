@@ -7,8 +7,9 @@ The spec served at `api.mxroute.com` carries staging and unreleased material
 as well as what is in production, so a change appearing there does not show
 that it is live. A change is merged into the provider only when a release
 entry in the [MXroute changelog][changelog], or on one of the release pages
-its sidebar lists, shows it as live. Every other change that would affect the
-provider is listed below.
+its sidebar lists, shows it as live, or when the live API is seen to enforce it
+and the evidence is recorded on the issue that tracks the work. Every other
+change that would affect the provider is listed below.
 
 [`openapi.yaml`](openapi.yaml) is the last spec document reviewed, copied
 whole, so it contains everything listed here. How a review runs is in

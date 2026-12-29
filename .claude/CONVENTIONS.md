@@ -104,7 +104,10 @@ Otherwise:
 
 - **A release entry shows it as live** → update the affected
   resources/schemas and `API-MAPPING.md`.
-- **No release entry does** → leave it out of the provider and record it in
+- **No release entry does, but the live API is seen to enforce it** → it may
+  be merged the same way, provided the evidence is recorded where the work is
+  tracked: the live run's record, on the issue.
+- **Neither** → leave it out of the provider and record it in
   `api/EXCLUSIONS.md`, with the reason. Once an excluded change is in the
   code, **remove** its entry; never mark it as moved.
 
@@ -117,8 +120,10 @@ release pages at the start of API-facing work, whatever the check returns, in
 sync included, and on every drift found outside a status report. An excluded
 change is already in the snapshot, so MXroute can release it without the check
 showing anything. When a release entry now shows an excluded change as live,
-bring the change into the provider and remove its entry from the list. If the
-changelog cannot be read, decide nothing and say so.
+bring the change into the provider and remove its entry from the list. An
+excluded change that the live API is seen to enforce may be brought in without
+a release entry, on the same recorded evidence, and its entry is removed the
+same way. If the changelog cannot be read, decide nothing from it and say so.
 
 **Every repo status report runs this check.** It is the integrity guard this
 repo adds to the `repo-status` skill: whenever a status of this repo is
