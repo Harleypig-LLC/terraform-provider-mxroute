@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,9 @@ const (
 	fakeServer     = "sentinel-server"
 	fakeUsername   = "sentinel-username"
 	fakeAPIKey     = "sentinel-key"
+
+	// fakeLabel is what the ownership record's name starts with.
+	fakeLabel = "_da-verify-0123456789abcdef0123456789abcdef"
 )
 
 // liveEnv returns a getenv for a complete, confirmed environment, with
@@ -90,6 +94,12 @@ type fakeMXroute struct {
 	// conflict answers an add with 409 and leaves the name on the account,
 	// as if someone else had just added it.
 	conflict func(name string) bool
+
+	// lookup answers a TXT question, for a check in another process.
+	lookup func(name string) string
+
+	// verificationKey is the answer to GET /verification-key.
+	verificationKey string
 }
 
 func newFakeMXroute() *fakeMXroute {
@@ -102,6 +112,9 @@ func newFakeMXroute() *fakeMXroute {
 		unverified:  func(string) bool { return false },
 		storeLimit:  func(_, requested int64, _ bool) (int64, int) { return requested, http.StatusOK },
 		maxPassword: 64,
+
+		verificationKey: `{"success":true,"data":{"key":"` + fakeLabel + `","record":{"type":"TXT","name":"` +
+			fakeLabel + `","value":"domain-verified"}}}`,
 	}
 }
 
@@ -137,7 +150,19 @@ func (f *fakeMXroute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if name, ok := strings.CutPrefix(r.URL.Path, "/lookup/"); ok {
+		_, _ = io.WriteString(w, f.lookup(name))
+
+		return
+	}
+
 	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+
+	if r.URL.Path == verificationKeyPath {
+		_, _ = io.WriteString(w, f.verificationKey)
+
+		return
+	}
 
 	w.Header().Set("X-Echo", r.Header.Get("X-Server")+r.Header.Get("X-Username")+r.Header.Get("X-API-Key"))
 	w.Header().Set("Set-Cookie", "session=cookie-value")
@@ -343,6 +368,9 @@ func TestLiveCheckGuards(t *testing.T) {
 	}{
 		"complete":             {nil, ""},
 		"CI set":               {map[string]string{"CI": "true"}, "CI is set"},
+		"GitHub Actions":       {map[string]string{"GITHUB_ACTIONS": "true"}, "GITHUB_ACTIONS is set"},
+		"pre-commit hook":      {map[string]string{"PRE_COMMIT": "1"}, "PRE_COMMIT is set"},
+		"git hook":             {map[string]string{"GIT_EXEC_PATH": "/usr/lib/git-core"}, "GIT_EXEC_PATH is set"},
 		"no domain":            {map[string]string{"MXROUTE_TEST_DOMAIN": ""}, "not an e2e-<run>"},
 		"live domain":          {map[string]string{"MXROUTE_TEST_DOMAIN": "harleydev.com"}, "not an e2e-<run>"},
 		"other zone":           {map[string]string{"MXROUTE_TEST_DOMAIN": "example.com"}, "not an e2e-<run>"},
@@ -463,6 +491,8 @@ func TestLiveProbe_scope(t *testing.T) {
 		{"DELETE", "/domains/live.example", "", false},
 		{"DELETE", "/domains/" + fakeLiveDomain + "/../live.example", "", false},
 		{"GET", "/reseller/users", "", false},
+		{"GET", "/verification-key", "", true},
+		{"POST", "/verification-key", "", false},
 	}
 
 	for _, tc := range cases {

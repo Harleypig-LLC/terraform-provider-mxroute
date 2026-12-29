@@ -12,6 +12,12 @@
   specific questions about the live API. It too is run by hand, accepts only
   an `e2e-<run>.harleydev.com` test domain, asks for confirmation, and refuses
   to run in CI. The decision is unchanged.
+- Note (2026-12-29, later): a `bin/live-checks` run no longer needs a person
+  at a terminal. The maintainer may ask for one in a session, which confirms
+  by naming the test domain on the command line, so the confirmation under
+  *Consequences* can be the maintainer's request instead of a typed answer.
+  The script also refuses to run in a pre-commit or git hook. The decision is
+  unchanged: nothing runs live automatically.
 
 ## Context
 

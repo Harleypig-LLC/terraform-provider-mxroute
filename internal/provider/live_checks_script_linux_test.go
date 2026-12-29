@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -63,6 +64,60 @@ chmod +x "$out"
 const fakeTerraform = `#!/bin/sh
 [ -z "$MXROUTE_SERVER$MXROUTE_USERNAME$MXROUTE_API_KEY" ] && echo '%s'
 `
+
+// fakeDNSToken stands for a credential the DNS command prints when it fails.
+const fakeDNSToken = "sentinel-dns-token"
+
+// fakeDNS stands in for linode-cli. The zone is a file with one record per
+// line: ID, name and value.
+//
+// Each of the DNS_* variables names the subcommand it applies to: DNS_FAIL
+// refuses it, DNS_LOST does the work but reports a failure, DNS_JUNK does it
+// and answers with something other than JSON. DNS_KEEP has a removal do
+// nothing, and DNS_ID is the ID a create claims to have made. DNS_KEY, "<signal> <subcommand> <n>", presses a key at the terminal
+// before the nth such call does its work.
+const fakeDNS = `#!/usr/bin/env bash
+env | grep -q '^MXROUTE_' && exit 9
+: < /dev/tty && exit 8
+echo "$*" >> "$DIR/dns-calls"
+echo 'a newer version is available' >&2
+[[ ${DNS_FAIL:-} == "$2" ]] && { echo ` + fakeDNSToken + ` | tee /dev/stderr; exit 1; }
+read -r signal verb nth <<< "${DNS_KEY:-}"
+if [[ $verb == "$2" ]] && (($(grep -c "^domains $verb " "$DIR/dns-calls") == nth)); then
+  read -r stat < "/proc/$PPID/stat"
+  read -r _ _ _ _ _ foreground _ <<< "${stat##*) }"
+  kill -s "$signal" -- "-$foreground"
+  sleep 0.3
+fi
+[[ $3 == 42 || $2 == list ]] || exit 7
+answer='[{}]'
+case $2 in
+  list) answer='[{"id":7,"domain":"example.org"},{"id":42,"domain":"harleydev.com"}]' ;;
+  records-list)
+    answer=''
+    while read -r id name value; do [[ $value == domain-verified ]] && type=TXT || type=CNAME; answer+=",{\"id\":$id,\"type\":\"$type\",\"name\":\"$name\",\"target\":\"$value\"}"; done < "$DIR/zone"
+    answer="[${answer#,}]" ;;
+  records-create)
+    [[ "$4 $5 $6 $8 ${10} ${11} ${12}" == '--type TXT --name --target --ttl_sec 300 --json' ]] || exit 6
+    id=$((100 + $(grep -c '^domains records-create' "$DIR/dns-calls")))
+    echo "$id $7 $9" >> "$DIR/zone"
+    answer="[{\"id\":${DNS_ID:-$id}}]" ;;
+  records-delete)
+    [[ -n ${DNS_KEEP:-} ]] || { grep -v "^$4 " "$DIR/zone" > "$DIR/zone.new"; mv "$DIR/zone.new" "$DIR/zone"; } ;;
+  *) exit 5 ;;
+esac
+[[ ${DNS_LOST:-} == "$2" ]] && exit 1
+[[ ${DNS_JUNK:-} == "$2" ]] && answer='junk '` + fakeDNSToken + `
+echo "$answer"
+`
+
+// fakeDNSWrapper runs fakeDNS, but only when its own arguments came through.
+const fakeDNSWrapper = `#!/bin/sh
+[ "$1 $2" = "run dns" ] && shift 2 && exec linode-cli "$@"
+`
+
+// emptyZone is the zone before a run: a wildcard, and a name of someone else.
+const emptyZone = "1 * elsewhere.example\n2 www elsewhere.example\n"
 
 const spamAllPass = `--- PASS: TestAccSpamSettingsResource (1.00s)
 --- PASS: TestAccSpamBlacklistEntryResource (1.00s)
@@ -136,6 +191,21 @@ func TestLiveCheckOnFake(t *testing.T) {
 		return errors.Join(resp.Body.Close(), ctx.Err())
 	}
 
+	liveNameservers = func(_ context.Context, zone string) ([]string, error) {
+		return []string{"ns1." + zone, "ns2." + zone}, nil
+	}
+
+	liveTXT = func(_ context.Context, _, name string) ([]string, error) {
+		resp, err := http.Get(fakeAPI + "/lookup/" + name) // #nosec G107 G704 -- the fake's own address
+		if err != nil {
+			return nil, err
+		}
+
+		value, err := io.ReadAll(resp.Body)
+
+		return []string{string(value)}, errors.Join(err, resp.Body.Close())
+	}
+
 	if err := runLiveCheck(os.Getenv(liveCheckEnv), os.Getenv, os.Stdout, fakeAPI); err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +220,15 @@ type scriptCase struct {
 
 	// typed is sent to the terminal before the script starts.
 	typed string
+
+	// typeProposed answers the prompt with the name it proposes.
+	typeProposed bool
+
+	// zone is added to emptyZone before the run.
+	zone string
+
+	// zoneLeft is what the run is expected to leave besides the zone it found.
+	zoneLeft string
 
 	stdin      string
 	env        map[string]string
@@ -172,6 +251,51 @@ type scriptRun struct {
 
 	calls []string
 	code  int
+
+	// dns holds the calls of the DNS command.
+	dns []string
+}
+
+// useZone has the fake look names up in the zone file, and refuse a domain
+// whose ownership record is not there.
+func (f *fakeMXroute) useZone(file string, unmanaged bool) {
+	f.lookup = func(name string) string {
+		zone, _ := os.ReadFile(file) // #nosec G304 -- in the test's own directory
+
+		for line := range strings.Lines(string(zone)) {
+			if fields := strings.Fields(line); fields[1]+".harleydev.com" == name {
+				return fields[2]
+			}
+		}
+
+		return "wildcard"
+	}
+
+	if !unmanaged {
+		f.unverified = func(name string) bool { return f.lookup(fakeLabel+"."+name) != "domain-verified" }
+	}
+}
+
+// terminalWriter keeps what the script writes to the terminal, and can answer
+// the prompt.
+type terminalWriter struct {
+	kept     *bytes.Buffer
+	terminal *os.File
+	answer   bool
+}
+
+var promptRE = regexp.MustCompile(`Type the test domain \((\S+)\) to continue: $`)
+
+func (w terminalWriter) Write(b []byte) (int, error) {
+	w.kept.Write(b)
+
+	if match := promptRE.FindSubmatch(w.kept.Bytes()); w.answer && match != nil {
+		if _, err := w.terminal.Write(append(match[1], '\n')); err != nil {
+			return 0, err
+		}
+	}
+
+	return len(b), nil
 }
 
 // openTerminal returns the two ends of a new pseudo-terminal.
@@ -214,6 +338,10 @@ func scriptEnv(t *testing.T, tc scriptCase, dir, fakeAPI string) []string {
 		"terraform": fmt.Sprintf(fakeTerraform, "Terraform v1.14.0"),
 		"other":     fmt.Sprintf(fakeTerraform, "OpenTofu v1.11.0"),
 		"broken":    "#!/bin/sh\nexit 1\n",
+
+		"linode-cli":  fakeDNS,
+		"dns-wrapper": fakeDNSWrapper,
+		"zone":        emptyZone + tc.zone,
 	} {
 		// #nosec G306 -- the script runs these, so they need the exec bit.
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o700); err != nil {
@@ -432,6 +560,7 @@ func runLiveScript(t *testing.T, tc scriptCase) scriptRun {
 	defer server.Close()
 
 	env := scriptEnv(t, tc, dir, server.URL)
+	tc.fake.useZone(filepath.Join(dir, "zone"), slices.Contains(tc.args, "--no-dns"))
 
 	command := tc.command
 	if command == "" {
@@ -499,7 +628,7 @@ func runLiveScript(t *testing.T, tc scriptCase) scriptRun {
 		defer close(copied)
 
 		// Ends with an error once the last user of the slave closes it.
-		_, _ = io.Copy(&terminal, master)
+		_, _ = io.Copy(terminalWriter{&terminal, master, tc.typeProposed}, master)
 	}()
 
 	// A run takes a second or two.
@@ -517,8 +646,17 @@ func runLiveScript(t *testing.T, tc scriptCase) scriptRun {
 
 	run.readFiles(t, dir)
 
+	zone, err := os.ReadFile(filepath.Join(dir, "zone")) // #nosec G304 -- in the test's own directory
+	if want := emptyZone + tc.zone + tc.zoneLeft; err != nil || string(zone) != want {
+		t.Errorf("the DNS zone holds (error %v):\n%s\nwant:\n%s", err, zone, want)
+	}
+
 	all := run.output + run.terminal + run.record
 	assertNoSecrets(t, all)
+
+	if strings.Contains(all, fakeDNSToken) || strings.Contains(all, "newer version") {
+		t.Errorf("output shows what the DNS command printed:\n%s", all)
+	}
 
 	if strings.Contains(all, "live.example") {
 		t.Errorf("output names a live domain:\n%s", all)
@@ -549,6 +687,10 @@ func (r *scriptRun) readFiles(t *testing.T, dir string) {
 		}
 	}
 
+	if logged, err := os.ReadFile(filepath.Join(dir, "dns-calls")); err == nil {
+		r.dns = strings.Split(strings.TrimSpace(string(logged)), "\n")
+	}
+
 	left, err := filepath.Glob(filepath.Join(dir, "tmp", "*"))
 	if err != nil {
 		t.Fatal(err)
@@ -568,8 +710,9 @@ func (r *scriptRun) readFiles(t *testing.T, dir string) {
 
 		r.record = string(record)
 
-		if !strings.Contains(r.terminal, file) {
-			t.Errorf("the terminal does not name the record %s:\n%s", file, r.terminal)
+		// Without a terminal, stderr has to name it.
+		if text := cmp.Or(r.terminal, r.output); !strings.Contains(text, "Saving the record to "+file) {
+			t.Errorf("the terminal does not name the record %s:\n%s", file, text)
 		}
 	}
 }
@@ -627,6 +770,8 @@ func TestRunWithDeadline(t *testing.T) {
 func TestLiveScript_refuses(t *testing.T) {
 	const yes = fakeLiveDomain + "\n"
 
+	confirmed := []string{"--confirm", fakeLiveDomain, "limit"}
+
 	cases := map[string]struct {
 		scriptCase
 		want string
@@ -635,10 +780,38 @@ func TestLiveScript_refuses(t *testing.T) {
 		// not before anything is built.
 		guardRuns bool
 	}{
-		"no argument":      {scriptCase{typed: yes}, "Usage:", false},
-		"unknown check":    {scriptCase{args: []string{"everything"}, typed: yes}, "unknown check: everything", false},
-		"CI set":           {scriptCase{args: []string{"all"}, typed: yes, env: map[string]string{"CI": "true"}}, "CI is set", false},
-		"no domain":        {scriptCase{args: []string{"all"}, typed: yes, env: map[string]string{"MXROUTE_TEST_DOMAIN": ""}}, "MXROUTE_TEST_DOMAIN is not set", false},
+		"no argument":    {scriptCase{typed: yes}, "no check given\n\nUsage:", false},
+		"two checks":     {scriptCase{args: []string{"limit", "spam"}, typed: yes}, "more than one check given", false},
+		"unknown option": {scriptCase{args: []string{"--yes", "limit"}, typed: yes}, "unknown option: --yes", false},
+		"unknown check":  {scriptCase{args: []string{"everything"}, typed: yes}, "unknown check: everything", false},
+		"CI set":         {scriptCase{args: []string{"all"}, typed: yes, env: map[string]string{"CI": "true"}}, "CI is set", false},
+		"GitHub Actions": {scriptCase{args: confirmed, noTerminal: true, env: map[string]string{"GITHUB_ACTIONS": "true"}}, "GITHUB_ACTIONS is set", false},
+		"CI, confirmed":  {scriptCase{args: confirmed, noTerminal: true, env: map[string]string{"CI": "true"}}, "CI is set", false},
+		"pre-commit":     {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"PRE_COMMIT": "1"}}, "PRE_COMMIT is set", false},
+		"pre-commit, confirmed": {
+			scriptCase{args: confirmed, noTerminal: true, env: map[string]string{"PRE_COMMIT": "1"}}, "PRE_COMMIT is set", false,
+		},
+		"git hook, confirmed": {
+			scriptCase{args: confirmed, noTerminal: true, env: map[string]string{"GIT_EXEC_PATH": "/usr/lib/git-core"}}, "GIT_EXEC_PATH is set", false,
+		},
+		"other domain confirmed": {
+			scriptCase{args: []string{"--confirm", "e2e-other.harleydev.com", "limit"}, typed: yes}, "--confirm does not name the test domain", false,
+		},
+		"nothing confirmed":  {scriptCase{args: []string{"limit", "--confirm"}, typed: yes}, "--confirm needs the test domain", false},
+		"empty confirmation": {scriptCase{args: []string{"--confirm", "", "limit"}, typed: yes}, "--confirm needs the test domain", false},
+		"live domain confirmed": {
+			scriptCase{args: []string{"--confirm", "harleydev.com", "limit"}, env: map[string]string{"MXROUTE_TEST_DOMAIN": "harleydev.com"}},
+			"not an e2e-<run>.harleydev.com name", true,
+		},
+		"no domain, confirmed": {
+			scriptCase{args: confirmed, env: map[string]string{"MXROUTE_TEST_DOMAIN": ""}}, "a new name to use for both: e2e-", false,
+		},
+		"no domain, no DNS": {
+			scriptCase{args: []string{"--no-dns", "limit"}, env: map[string]string{"MXROUTE_TEST_DOMAIN": ""}}, "MXROUTE_TEST_DOMAIN is not set", false,
+		},
+		"proposed name not typed": {
+			scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_TEST_DOMAIN": ""}}, "not confirmed", true,
+		},
 		"no server":        {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_SERVER": ""}}, "MXROUTE_SERVER is not set", false},
 		"no username":      {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_USERNAME": ""}}, "MXROUTE_USERNAME is not set", false},
 		"no key":           {scriptCase{args: []string{"limit"}, typed: yes, env: map[string]string{"MXROUTE_API_KEY": ""}}, "MXROUTE_API_KEY is not set", false},
@@ -676,6 +849,10 @@ func TestLiveScript_refuses(t *testing.T) {
 			if len(tc.fake.requests) > 0 {
 				t.Errorf("a refused run sent %v", tc.fake.requests)
 			}
+
+			if len(run.dns) > 0 {
+				t.Errorf("a refused run called the DNS command: %v", run.dns)
+			}
 		})
 	}
 }
@@ -687,7 +864,7 @@ func TestLiveScript_runsAll(t *testing.T) {
 		t.Errorf("exit %d, output:\n%s", run.code, run.output)
 	}
 
-	want := []string{"guard", "absent", "spam", "spam-finish", "limit", "password", "cooldown"}
+	want := []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "limit", "password", "cooldown", "dns-cleanup"}
 	if got := run.modes(); !slices.Equal(got, want) {
 		t.Errorf("ran %v, want %v", got, want)
 	}
@@ -775,15 +952,15 @@ func TestLiveScript_reportsFailure(t *testing.T) {
 		env   map[string]string
 		want  []string
 	}{
-		"check fails":         {"password", map[string]string{"FAIL_MODE": "password"}, []string{"guard", "password"}},
-		"check is no test":    {"password", map[string]string{"SILENT_MODE": "password"}, []string{"guard", "password"}},
-		"verdict is masked":   {"password", map[string]string{"MXROUTE_USERNAME": "verdict"}, []string{"guard", "password"}},
-		"absent fails":        {"spam", map[string]string{"FAIL_MODE": "absent"}, []string{"guard", "absent"}},
-		"absent is no test":   {"spam", map[string]string{"SILENT_MODE": "absent"}, []string{"guard", "absent"}},
-		"finish fails":        {"spam", map[string]string{"FAIL_MODE": "spam-finish"}, []string{"guard", "absent", "spam", "spam-finish"}},
-		"finish is no test":   {"spam", map[string]string{"SILENT_MODE": "spam-finish"}, []string{"guard", "absent", "spam", "spam-finish"}},
-		"spam tests not run":  {"spam", map[string]string{"SPAM_LOG": "testing: warning: no tests to run\nPASS\n"}, []string{"guard", "absent", "spam", "spam-finish"}},
-		"spam tests all skip": {"spam", map[string]string{"SPAM_LOG": strings.ReplaceAll(spamAllPass, "PASS", "SKIP")}, []string{"guard", "absent", "spam", "spam-finish"}},
+		"check fails":         {"password", map[string]string{"FAIL_MODE": "password"}, []string{"guard", "dns-setup", "password", "dns-cleanup"}},
+		"check is no test":    {"password", map[string]string{"SILENT_MODE": "password"}, []string{"guard", "dns-setup", "password", "dns-cleanup"}},
+		"verdict is masked":   {"password", map[string]string{"MXROUTE_USERNAME": "verdict"}, []string{"guard", "dns-setup", "password", "dns-cleanup"}},
+		"absent fails":        {"spam", map[string]string{"FAIL_MODE": "absent"}, []string{"guard", "dns-setup", "absent", "dns-cleanup"}},
+		"absent is no test":   {"spam", map[string]string{"SILENT_MODE": "absent"}, []string{"guard", "dns-setup", "absent", "dns-cleanup"}},
+		"finish fails":        {"spam", map[string]string{"FAIL_MODE": "spam-finish"}, []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}},
+		"finish is no test":   {"spam", map[string]string{"SILENT_MODE": "spam-finish"}, []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}},
+		"spam tests not run":  {"spam", map[string]string{"SPAM_LOG": "testing: warning: no tests to run\nPASS\n"}, []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}},
+		"spam tests all skip": {"spam", map[string]string{"SPAM_LOG": strings.ReplaceAll(spamAllPass, "PASS", "SKIP")}, []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}},
 	}
 
 	for name, tc := range cases {
@@ -802,8 +979,8 @@ func TestLiveScript_reportsFailure(t *testing.T) {
 }
 
 // interruptOn returns a fake API that types key at the terminal while a check
-// waits for the answer to its nth request with method, and the hook that gives
-// it the terminal.
+// waits for the answer to its nth request with method, or its nth DNS question
+// if method is "lookup", and the hook that gives it the terminal.
 func interruptOn(key, method string, nth int32) (fake *fakeMXroute, started func(*os.File)) {
 	fake = newFakeMXroute()
 
@@ -812,7 +989,17 @@ func interruptOn(key, method string, nth int32) (fake *fakeMXroute, started func
 	var seen atomic.Int32
 
 	fake.before = func(r *http.Request) {
-		if r.Method != method || strings.HasPrefix(r.URL.Path, "/clock/") || seen.Add(1) != nth {
+		kind := r.Method
+
+		switch path := r.URL.Path; {
+		case strings.HasPrefix(path, "/lookup/"):
+			kind = "lookup"
+
+		case strings.HasPrefix(path, "/clock/"), path == verificationKeyPath:
+			return
+		}
+
+		if kind != method || seen.Add(1) != nth {
 			return
 		}
 
@@ -845,7 +1032,7 @@ func TestLiveScript_interrupt(t *testing.T) {
 				env: map[string]string{"INTERRUPT_SPAM": signal, "TF_ACC_TEMP_DIR": "$DIR/tmp"},
 			})
 
-			if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+			if want := []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}; run.code != 1 || !slices.Equal(run.modes(), want) {
 				t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
 			}
 
@@ -871,7 +1058,7 @@ func TestLiveScript_interruptAtStart(t *testing.T) {
 					env: map[string]string{interruptStartEnv: signal + " " + starting},
 				})
 
-				if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+				if want := []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}; run.code != 1 || !slices.Equal(run.modes(), want) {
 					t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
 				}
 
@@ -906,7 +1093,7 @@ func TestLiveScript_interruptBetweenForks(t *testing.T) {
 				env: map[string]string{"FAIL_MODE": liveCheckSpam},
 			})
 
-			if want := []string{"guard", "absent", "spam", "spam-finish"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+			if want := []string{"guard", "dns-setup", "absent", "spam", "spam-finish", "dns-cleanup"}; run.code != 1 || !slices.Equal(run.modes(), want) {
 				t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
 			}
 
