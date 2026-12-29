@@ -44,6 +44,27 @@ usage_error() {
 }
 
 #-----------------------------------------------------------------------------
+# Succeed if file $1 looks like an OpenAPI document: YAML, with or without
+# quotes on the key, or JSON, whose keys can be in any order. Either may start
+# with a byte-order mark. HTML is refused first, because a documentation page
+# can have a whole spec embedded in it.
+is_openapi() {
+  local bom=$'\xef\xbb\xbf' start
+
+  start=$(head -c 512 -- "$1")
+  start=${start#"$bom"}
+  start=${start#"${start%%[![:space:]]*}"}
+
+  case $start in
+    '<'*) return 1 ;;
+
+    '{'*) grep -qE '"openapi"[[:space:]]*:[[:space:]]*"[0-9]' -- "$1" ;;
+
+    *) LC_ALL=C grep -qE "^($bom)?(openapi|\"openapi\"|'openapi'):" -- "$1" ;;
+  esac
+}
+
+#-----------------------------------------------------------------------------
 output=''
 
 while (($#)); do
@@ -88,7 +109,7 @@ curl -fsS --location --max-time 30 --output "$fetched" -- "$url" \
 [[ -s $fetched ]] || die "empty response: $url"
 
 # An error page can arrive with HTTP 200, and would be diffed as drift.
-grep -q '^openapi:' -- "$fetched" || die "not an OpenAPI document: $url"
+is_openapi "$fetched" || die "not an OpenAPI document: $url"
 
 if [[ -n $output ]]; then
   # Not cp: that would carry over mktemp's 0600 mode.
