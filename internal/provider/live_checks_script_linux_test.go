@@ -35,18 +35,32 @@ import (
 // mode to this test binary: the filter as it is, a check through
 // TestLiveCheckOnFake.
 //
+// FAIL_FILTER names the log whose filter works but reports lost output.
+// INTERRUPT_AFTER names a mode that succeeds, but during which the script alone
+// gets a signal.
+//
 // The tests that use it are not parallel: a file another test has just written
 // can fail to execute ("text file busy") while a third one is forking.
 const fakeGo = `#!/usr/bin/env bash
 while (($#)); do [[ $1 == -o ]] && out=$2; shift; done
+[[ $out == */container.test && "${CGO_ENABLED:-} ${GOOS:-}" != '0 linux' ]] && exit 1
 cat > "$out" << 'STUB'
 #!/usr/bin/env bash
-[[ ${MXROUTE_LIVE_CHECK:-} == filter ]] && exec "$REAL" "$@"
+if [[ ${MXROUTE_LIVE_CHECK:-} == filter ]]; then
+  [[ ${MXROUTE_LIVE_CHECK_LOG##*/} == "${FAIL_FILTER:-}" ]] || exec "$REAL" "$@"
+  "$REAL" "$@"
+  exit 1
+fi
 mode=${MXROUTE_LIVE_CHECK:-spam}
 echo "$mode confirmed=${MXROUTE_LIVE_CHECK_CONFIRMED:-} tf=${TF_ACC_TERRAFORM_PATH:-} acc=${TF_ACC:-} host=${TF_ACC_PROVIDER_HOST:-} log=${TF_LOG:-}${TF_ACC_LOG_PATH:-}." >> "$CALLS"
 [[ $mode == spam-finish ]] && grep SigIgn "/proc/$PPID/status" > "$DIR/ignored"
 [[ $mode == "${FAIL_MODE:-}" ]] && exit 1
 [[ $mode == "${SILENT_MODE:-}" ]] && exit 0
+if [[ $mode == "${INTERRUPT_AFTER:-}" ]]; then
+  "$REAL" -test.run '^TestLiveCheckOnFake$' || exit
+  kill -s INT "$PPID"
+  exit 0
+fi
 [[ $mode == spam ]] || exec "$REAL" -test.run '^TestLiveCheckOnFake$'
 echo "leak $MXROUTE_API_KEY $MXROUTE_USERNAME $MXROUTE_SERVER live.example on $MXROUTE_TEST_DOMAIN"
 if [[ -n ${INTERRUPT_SPAM:-} ]]; then
@@ -1061,6 +1075,48 @@ func TestLiveScript_interrupt(t *testing.T) {
 
 			if _, end, _ := strings.Cut(run.output, "cleanup: confirmed"); !strings.Contains(end, "The record is in") {
 				t.Errorf("the script did not wait for the cleanup:\n%s", run.output)
+			}
+		})
+	}
+}
+
+// TestLiveScript_interruptBeforeTests covers a signal that the step before the
+// tests did not see: it succeeds, and the tests must not start all the same.
+func TestLiveScript_interruptBeforeTests(t *testing.T) {
+	for check, args := range map[string][]string{"spam": {"spam"}, "acceptance": {"--cli", "tofu:1.12", "acceptance"}} {
+		t.Run(check, func(t *testing.T) {
+			env := map[string]string{"INTERRUPT_AFTER": "absent"}
+			if check == "acceptance" {
+				env = acceptanceEnv(t, env)
+			}
+
+			run := runLiveScript(t, scriptCase{args: args, typed: fakeLiveDomain + "\n", env: env})
+
+			if want := []string{"guard", "dns-setup", "absent", "dns-cleanup"}; run.code != 1 || !slices.Equal(run.modes(), want) {
+				t.Errorf("exit %d, ran %v; want exit 1 and %v", run.code, run.modes(), want)
+			}
+
+			if !strings.Contains(run.record, "absent: confirmed") || strings.Contains(strings.Join(run.docker, "\n"), "/container.test") {
+				t.Errorf("the suite started after the signal, or the step before it failed: %q\n%s", run.docker, run.record)
+			}
+		})
+	}
+}
+
+// TestLiveScript_testOutputLost covers output that is lost only while the tests
+// run. Everything else works, so nothing but this can fail the run.
+func TestLiveScript_testOutputLost(t *testing.T) {
+	for check, args := range map[string][]string{"spam": {"spam"}, "acceptance": {"--cli", "tofu:1.12", "acceptance"}} {
+		t.Run(check, func(t *testing.T) {
+			env := map[string]string{"FAIL_FILTER": check + ".log"}
+			if check == "acceptance" {
+				env = acceptanceEnv(t, env)
+			}
+
+			run := runLiveScript(t, scriptCase{args: args, typed: fakeLiveDomain + "\n", env: env})
+
+			if run.code != 1 || !strings.Contains(run.output, "part of the output was lost") || !strings.Contains(run.record, "cleanup: confirmed") {
+				t.Errorf("exit %d, want 1, a cleaned account and the loss reported:\n%s", run.code, run.output)
 			}
 		})
 	}

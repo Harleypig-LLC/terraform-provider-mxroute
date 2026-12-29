@@ -1,12 +1,15 @@
 package provider
 
 import (
+	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // These tests cover the acceptance check of bin/live-checks with a stub in
@@ -16,7 +19,8 @@ import (
 // with its name and the test domain, and the suite in it prints SUITE_LOG.
 //
 // DOCKER_CLI is what the CLI in the image answers to "version". DOCKER_FAIL
-// names a subcommand to refuse. DOCKER_KEEP has a removal do nothing.
+// names a subcommand to refuse. DOCKER_KEEP has a removal do nothing, and
+// DOCKER_KEEP_ONCE has only the first one. SUITE_EXIT is the suite's exit status.
 // INTERRUPT_SUITE presses a key while the suite runs. The container outlives
 // that, as a real one does, and adds the domain just before it is removed.
 const fakeDocker = `#!/usr/bin/env bash
@@ -42,9 +46,12 @@ case $1 in
       exit 1
     fi
     printf '%s' "$SUITE_LOG"
-    [[ -n ${DOCKER_KEEP:-} ]] || rm "$DIR/container" ;;
+    [[ -n ${DOCKER_KEEP:-}${DOCKER_KEEP_ONCE:-} ]] || rm "$DIR/container"
+    [[ $SUITE_LOG == *'--- FAIL'* ]] && failed=1
+    exit "${SUITE_EXIT:-${failed:-0}}" ;;
   rm)
     [[ -e $DIR/container && -z ${DOCKER_KEEP:-} ]] || exit 0
+    [[ -n ${DOCKER_KEEP_ONCE:-} ]] && (($(grep -c '^rm ' "$DIR/docker-calls") == 1)) && exit 1
     if [[ -n ${INTERRUPT_SUITE:-} ]]; then
       read -r _ domain < "$DIR/container"
       address=${LIVE_CHECK_TEST_FAKE_API#http://}
@@ -54,7 +61,12 @@ case $1 in
       cat <&3 > /dev/null
     fi
     rm "$DIR/container" ;;
-  ps) [[ ! -e $DIR/container ]] || echo 0123456789ab ;;
+  ps)
+    # Like docker, it lists a stopped container only with --all, and nothing at
+    # all when the filter does not match.
+    [[ -e $DIR/container ]] || exit 0
+    read -r name _ < "$DIR/container"
+    [[ $* == *' --all '* && $* == *" --filter name=^$name\$" ]] && echo 0123456789ab ;;
 esac
 exit 0
 `
@@ -169,11 +181,20 @@ func TestLiveScript_acceptance(t *testing.T) {
 			for _, want := range []string{
 				" --env TF_ACC_TERRAFORM_PATH=/usr/local/bin/" + tool + " ", " --env TF_ACC_PROVIDER_HOST=" + tc.host + " ",
 				" --env TF_ACC=1 ", "/container.test:/container.test:ro sha256:built /container.test ",
-				" -test.run " + acceptancePattern,
+				" -test.run " + acceptancePattern, " --rm ", " --init ", " --log-driver none ",
+				fmt.Sprintf(" --user %d:%d ", os.Getuid(), os.Getgid()),
 			} {
 				if !strings.Contains(suite, want) {
 					t.Errorf("docker %s\nlacks %q", suite, want)
 				}
+			}
+
+			if !strings.Contains(run.docker[0], "build --pull ") || !strings.HasPrefix(run.docker[1], "run --rm --network none ") {
+				t.Errorf("docker did not look for a newer image, or gave the version command a network: %q", run.docker[:2])
+			}
+
+			if !regexp.MustCompile(`\nFROM docker\.io/library/alpine:\S+@sha256:[0-9a-f]{64}\nCOPY .*\nWORKDIR /suite\n$`).MatchString(run.dockerfile) {
+				t.Errorf("the base image is not pinned, or the suite has no directory of its own:\n%s", run.dockerfile)
 			}
 		})
 	}
@@ -264,6 +285,7 @@ func TestLiveScript_acceptanceReportsFailure(t *testing.T) {
 		"the suite stops early": {map[string]string{"SUITE_LOG": suiteLog(t, map[string]string{"TestAccDomainResource": ""})}, "no result from: TestAccDomainResource"},
 		"the suite is empty":    {map[string]string{"SUITE_LOG": "PASS\n"}, "INCONCLUSIVE"},
 		"the container stays":   {map[string]string{"DOCKER_KEEP": "1"}, "CONTAINER NOT REMOVED"},
+		"the suite panics":      {map[string]string{"SUITE_EXIT": "2"}, "INCONCLUSIVE with OpenTofu v1.12.3"},
 		"docker cannot list":    {map[string]string{"DOCKER_FAIL": "ps"}, "CONTAINER NOT REMOVED"},
 	}
 
@@ -281,6 +303,37 @@ func TestLiveScript_acceptanceReportsFailure(t *testing.T) {
 				t.Errorf("ran %v, want %v", got, acceptanceModes)
 			}
 		})
+	}
+}
+
+func TestLiveScript_acceptanceRemovesAgain(t *testing.T) {
+	run := runLiveScript(t, scriptCase{
+		args: []string{"--cli", "tofu:1.12", "acceptance"}, typed: fakeLiveDomain + "\n",
+		env: acceptanceEnv(t, map[string]string{"DOCKER_KEEP_ONCE": "1"}),
+	})
+
+	if run.code != 0 || run.container != "" || countPrefix(run.docker, "rm --force ") != 2 {
+		t.Errorf("exit %d, want 0 after a second removal; still there: %q, calls %q", run.code, run.container, run.docker)
+	}
+}
+
+// TestLiveScript_acceptanceLateAdd covers an add by the suite that takes effect
+// after the container is gone. Only the wait in the DNS setup moves the fake's
+// clock before the cleanup.
+func TestLiveScript_acceptanceLateAdd(t *testing.T) {
+	fake := newFakeMXroute()
+	fake.appearAt[fakeLiveDomain] = fake.now.Add(dnsFirstLook + 15*time.Second)
+
+	run := runLiveScript(t, scriptCase{
+		args: []string{"--cli", "tofu:1.12", "acceptance"}, typed: fakeLiveDomain + "\n", fake: fake, env: acceptanceEnv(t, nil),
+	})
+
+	if len(fake.appearAt) > 0 {
+		t.Error("the cleanup ended before the late add took effect")
+	}
+
+	if want := "remove " + fakeLiveDomain + " -> HTTP 204"; run.code != 0 || !strings.Contains(run.record, want) {
+		t.Errorf("exit %d, want 0 and %q:\n%s", run.code, want, run.record)
 	}
 }
 

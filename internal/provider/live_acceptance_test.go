@@ -26,6 +26,9 @@ const (
 
 	liveContainerEnv = "MXROUTE_LIVE_CHECK_CONTAINER"
 
+	// liveSuiteExitEnv is the exit status of the suite's docker command.
+	liveSuiteExitEnv = "MXROUTE_LIVE_CHECK_SUITE_EXIT"
+
 	// writeOnlyTest creates a mailbox, so it needs the live account and a CLI
 	// that has write-only attributes.
 	writeOnlyTest = "TestAccEmailAccountResource"
@@ -37,8 +40,10 @@ const (
 	// write-only attributes.
 	writeOnlyError = "WriteOnly Attribute Not Allowed"
 
-	// danglingError is what the test framework says when a destroy failed.
+	// danglingError and checkError are what the test framework says when a
+	// destroy failed, and when a test's own assertion did.
 	danglingError = "there may be dangling resources"
+	checkError    = "Check failed"
 )
 
 // maySkipRE matches the tests that need what the container is not given: a
@@ -81,7 +86,7 @@ func listAcceptanceTests() ([]string, error) {
 
 // finishAcceptance removes the container before anything else: it outlives an
 // interrupted docker command, and could add a domain after the cleanup.
-func (p *liveProbe) finishAcceptance(container, cli string) error {
+func (p *liveProbe) finishAcceptance(container, cli, suiteExit string) error {
 	removeErr := p.removeContainer(container)
 
 	log, err := os.ReadFile(filepath.Join(p.dir, "acceptance.log")) // #nosec G304 G703 -- the script's own work directory
@@ -91,7 +96,7 @@ func (p *liveProbe) finishAcceptance(container, cli string) error {
 	if err = errors.Join(err, listErr); err != nil {
 		p.printVerdict("INCONCLUSIVE - %v", err)
 	} else {
-		err = p.acceptanceVerdict(string(log), cli, tests)
+		err = p.acceptanceVerdict(string(log), cli, suiteExit, tests)
 	}
 
 	// Nothing here can tell whether the suite's last add was answered.
@@ -135,9 +140,10 @@ func (p *liveProbe) removeContainer(name string) error {
 	return fmt.Errorf("CONTAINER NOT REMOVED, run `docker rm -f %s`, then check the panel for %s: %w", name, p.cfg.domain, err)
 }
 
-// acceptanceVerdict reads the log rather than the suite's exit status: a suite
-// whose live tests were all skipped succeeds too.
-func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
+// acceptanceVerdict needs both the log and the suite's exit status. A suite
+// whose live tests were all skipped succeeds too, and one can crash after its
+// last result.
+func (p *liveProbe) acceptanceVerdict(log, cli, suiteExit string, tests []string) error {
 	supported, err := hasWriteOnly(cli)
 	if err != nil {
 		p.printVerdict("INCONCLUSIVE - %v", err)
@@ -145,14 +151,16 @@ func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
 		return err
 	}
 
-	results, failures := parseSpamLog(log)
+	logs, firstFailed := parseSpamLog(log)
+
+	p.noteForeignDomain(logs[firstFailed])
 
 	var failed, skipped, unduly, missing, unexplained []string
 
 	passed := 0
 
 	for _, name := range tests {
-		switch results[name] {
+		switch logs[name].result {
 		case "PASS":
 			passed++
 
@@ -166,27 +174,24 @@ func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
 		case "FAIL":
 			failed = append(failed, name)
 
-			if supported || !refusedWriteOnly(failures[name]) {
+			if supported || !refusedWriteOnly(logs[name]) {
 				unexplained = append(unexplained, name)
 			}
 
 		default:
 			missing = append(missing, name)
 		}
-
-		for _, failure := range failures[name] {
-			// The domain was absent before the suite, so a conflict means that
-			// someone else added it, unless a test failed to remove its own.
-			if strings.HasPrefix(failure.text, domainAddError) && failure.status == "409" &&
-				!strings.Contains(strings.Join(strings.Fields(log), " "), danglingError) {
-				p.foreign[p.cfg.domain] = true
-			}
-		}
 	}
 
 	counts := fmt.Sprintf("%d passed, %d failed, %d skipped, %d did not finish", passed, len(failed), len(skipped), len(missing))
 	if len(skipped) > 0 {
 		counts += "; skipped: " + strings.Join(skipped, ", ")
+	}
+
+	// A test binary ends with 1 when a test failed, a refused one included.
+	wantExit := "0"
+	if len(failed) > 0 {
+		wantExit = "1"
 	}
 
 	switch {
@@ -204,6 +209,11 @@ func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
 		p.printVerdict("INCONCLUSIVE with %s - %s", cli, counts)
 
 		return fmt.Errorf("skipped, but should have run: %s", strings.Join(unduly, ", "))
+
+	case suiteExit != wantExit:
+		p.printVerdict("INCONCLUSIVE with %s - %s; the suite ended with exit status %q, not %s", cli, counts, suiteExit, wantExit)
+
+		return errors.New("the acceptance suite did not end as its results say it should")
 
 	case supported:
 		p.printVerdict("the suite PASSES with %s - %s", cli, counts)
@@ -223,8 +233,12 @@ func (p *liveProbe) acceptanceVerdict(log, cli string, tests []string) error {
 
 // refusedWriteOnly reports whether a test failed only because the CLI has no
 // write-only attributes.
-func refusedWriteOnly(failures []spamError) bool {
-	return len(failures) > 0 && !slices.ContainsFunc(failures, func(failure spamError) bool {
+func refusedWriteOnly(test testLog) bool {
+	if strings.Contains(test.text, danglingError) || strings.Contains(test.text, checkError) {
+		return false
+	}
+
+	return len(test.errors) > 0 && !slices.ContainsFunc(test.errors, func(failure spamError) bool {
 		return !strings.HasPrefix(failure.text, writeOnlyError)
 	})
 }

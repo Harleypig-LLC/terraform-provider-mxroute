@@ -143,7 +143,8 @@ from the container while it exists.
 
 The verdict is `PASSES`, `FAILS`, or `INCONCLUSIVE`, and lists the tests that
 were skipped. Only those that need a reseller account or an unverified domain
-may be; any other skip is `INCONCLUSIVE`. Below 1.11 it is `REFUSED AS EXPECTED` when the tests
+may be; any other skip is `INCONCLUSIVE`, and so is a suite whose exit status
+does not fit its results. Below 1.11 it is `REFUSED AS EXPECTED` when the tests
 that send a mailbox password are refused for want of write-only attributes and
 nothing else fails. Only `PASSES` and `REFUSED AS EXPECTED` exit with 0.
 
@@ -154,12 +155,16 @@ Known limits:
   stays on the account.
 - **Someone else's domain can be removed.** Cleanup removes everything at or
   under the test domain. A name that another run adds there is spared only if
-  the check's own attempt to add it got a `409`.
+  the check's own attempt to add it got a `409`. In the `spam` and `acceptance`
+  checks that attempt must also be in the first test that fails: after a
+  failure, the domain may be one the tests added themselves.
 - **The short server name** (the first label of `MXROUTE_SERVER`) is masked
   only where it stands as a separate word. `--help` lists what else the
   masking does not cover.
 - **A key can be missed.** One pressed in the instant the spam cleanup starts
-  is ignored; if the next check starts, press it again.
+  is ignored; if the next check starts, press it again. So can one pressed
+  while the container of the `acceptance` check starts; if the suite goes on,
+  press it again.
 - **A reused name can fail.** The zone has a wildcard record. A name that is
   looked up while it has no TXT record gets the wildcard's answer, and
   resolvers may keep that for a day. The script cannot see what a resolver has

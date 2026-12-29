@@ -1246,6 +1246,18 @@ func TestSpamVerdict(t *testing.T) {
 			spamLog(settings, "mxroute_domain.test", "Error creating domain", "mxroute API CONFLICT (HTTP 409): exists") + pass(blacklist) + pass(whitelist),
 			"INCONCLUSIVE", true, true,
 		},
+
+		// The tests run in the order of their files, so blacklist is first.
+		"domain add 409 after one that was cut off": {
+			spamLog(blacklist, "mxroute_domain.test", "Error creating domain", "Client.Timeout exceeded while awaiting headers") +
+				spamLog(settings, "mxroute_domain.test", "Error creating domain", "mxroute API CONFLICT (HTTP 409): exists") + pass(whitelist),
+			"INCONCLUSIVE", true, false,
+		},
+		"domain add 409 before another failure": {
+			spamLog(blacklist, "mxroute_domain.test", "Error creating domain", "mxroute API CONFLICT (HTTP 409): exists") +
+				spamLog(settings, "mxroute_domain.test", "Error creating domain", "Client.Timeout exceeded while awaiting headers") + pass(whitelist),
+			"INCONCLUSIVE", true, true,
+		},
 		"skipped": {"--- SKIP: " + settings + " (0.00s)\n", "TestAccSpamSettingsResource SKIP; TestAccSpamBlacklistEntryResource DID NOT RUN", true, false},
 		"empty":   {"", "INCONCLUSIVE", true, false},
 	}

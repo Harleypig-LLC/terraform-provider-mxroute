@@ -106,8 +106,16 @@ Container:
   for that reason and nothing else fails.
 
   The cleanup removes the container first. A killed script leaves it running:
-  stop it with "docker rm -f" and the name in the record. The image is kept, as
-  mxroute-live-checks:<tool>-<version>.
+  stop it with "docker rm -f" and the name in the record.
+
+  The image is kept, as mxroute-live-checks:<tool>-<version>. When a version
+  such as 1.12 moves to a newer patch, the new image takes that name and the
+  older one stays without a name. "docker image ls --filter dangling=true"
+  lists such images, with those of other programs, and "docker image rm ID"
+  removes one.
+
+  Ctrl-C can get lost while the container starts. If the suite goes on after
+  it, press it again.
 
 DNS:
   MXroute adds a domain only if its ownership TXT record is in DNS. Before the
@@ -311,14 +319,17 @@ DOCKERFILE
 }
 
 #-----------------------------------------------------------------------------
-# Run the acceptance suite in the container. Its result is read from the log.
+# Run the acceptance suite in the container. Its result is read from the log and
+# its exit status.
 # The credentials are named here, never written out: a command line is public.
 run_acceptance_suite() {
   say "Running the acceptance suite with $cli_found in the container $container, outside the request guard of the other checks."
 
   local -a codes
 
-  docker run --rm --init --name "$container" --user "$(id -u):$(id -g)" \
+  # Docker would otherwise keep the output, unmasked, for as long as the
+  # container exists.
+  docker run --rm --init --log-driver none --name "$container" --user "$(id -u):$(id -g)" \
     --env MXROUTE_SERVER --env MXROUTE_USERNAME --env MXROUTE_API_KEY \
     --env MXROUTE_TEST_DOMAIN --env HOME=/tmp --env TF_ACC=1 \
     --env "TF_ACC_TERRAFORM_PATH=/usr/local/bin/$cli_tool" \
@@ -326,6 +337,9 @@ run_acceptance_suite() {
     --volume "$work/container.test:/container.test:ro" \
     "$image" /container.test -test.v -test.run '^TestAcc[A-Z]' 2>&1 \
     | filter "$work/acceptance.log" && codes=(0 0) || codes=("${PIPESTATUS[@]}")
+
+  # For the cleanup, which gives the verdict.
+  export MXROUTE_LIVE_CHECK_SUITE_EXIT=${codes[0]}
 
   ((! ${codes[1]:-1})) || output_lost=1
 }
