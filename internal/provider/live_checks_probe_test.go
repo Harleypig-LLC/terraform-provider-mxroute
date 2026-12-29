@@ -1222,7 +1222,7 @@ func TestSpamVerdict(t *testing.T) {
 		},
 		"write 500 without an envelope": {
 			spamLog(settings, "mxroute_spam_settings.test", "Error applying spam settings",
-				"decoding response envelope (PATCH /domains/x/spam/settings, HTTP 500): invalid character") + pass(blacklist) + pass(whitelist),
+				"mxroute API SERVER_ERROR (HTTP 500): Internal Server Error") + pass(blacklist) + pass(whitelist),
 			"STILL FAIL with HTTP 500", false, false,
 		},
 		"one write 500": {

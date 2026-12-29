@@ -32,6 +32,13 @@ BUG FIXES:
   the response gives no other usable wait, the provider now waits 1 second
   before the first retry and doubles the wait for each one after that. For a
   domain add or remove it waits 10 seconds before every retry.
+* provider: when a proxy in front of the API answers with an error page, for
+  example an HTML page with HTTP 502 or 503, the error now names that HTTP
+  error, for example "(HTTP 502): Bad Gateway". Previously it was reported as
+  a JSON decoding problem, such as "invalid character '<'".
+* provider: a response with an HTTP error status is now always treated as a
+  failure, even if its body says that the request succeeded. A rate-limited
+  one (HTTP 429) is retried. Previously the provider took it as a success.
 
 NOTES:
 
