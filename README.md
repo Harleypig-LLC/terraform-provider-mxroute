@@ -1,13 +1,21 @@
 # terraform-provider-mxroute
 
+> [!IMPORTANT]
+> **This provider is moving to the `Harleypig-LLC` organization
+> ([#101][move]). You do not need to do anything yet:** `harleypig/mxroute`
+> keeps working. After the move, set `source = "harleypig-llc/mxroute"` and run
+> `terraform state replace-provider harleypig/mxroute harleypig-llc/mxroute`.
+> The Terraform Registry has versions up to 1.0.0 only; the next release is
+> planned for the new address.
+
 A [Terraform](https://www.terraform.io) provider for
 [MXroute](https://mxroute.com) email hosting, built on the
 [terraform-plugin-framework][fw]. It manages MXroute domains, mailboxes,
 forwarders, pointers, and spam settings through the MXroute REST API
 (`api.mxroute.com`).
 
-> **Status: early development.** The scaffold is in place; resources are being
-> added. Not yet published to the Terraform Registry.
+> **Status: stable (1.x).** Targets MXroute API 1.x. Published on the Terraform
+> and OpenTofu registries as `harleypig/mxroute`.
 
 ## Why
 
@@ -47,3 +55,4 @@ the provider's resources and data sources.
 [MIT](LICENSE).
 
 [fw]: https://github.com/hashicorp/terraform-plugin-framework
+[move]: https://github.com/harleypig/terraform-provider-mxroute/issues/101
