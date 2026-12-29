@@ -20,7 +20,7 @@ It covers the account end to end:
   ownership-verification key exposed as data sources (`mxroute_dns`,
   `mxroute_verification_key`).
 - **Mailboxes** — email accounts (`mxroute_email_account`) with write-only
-  passwords, storage quota, and daily send limits.
+  passwords and a storage quota. The daily send limit is reported, not set.
 - **Routing** — forwarders/aliases (`mxroute_forwarder`), domain pointers
   (`mxroute_pointer`), and the per-domain catch-all policy
   (`mxroute_catch_all` — deliver, reject, or discard unmatched mail).

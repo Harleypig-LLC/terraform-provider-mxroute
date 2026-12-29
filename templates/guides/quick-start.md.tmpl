@@ -22,8 +22,8 @@ gets mail *provisioned* on MXroute; DNS is what makes it *deliver*.
 ## Prerequisites
 
 - **Terraform >= 1.11 or OpenTofu >= 1.11.** Mailbox passwords use write-only
-  arguments, which both tools added in 1.11. For OpenTofu, also read [Using
-  OpenTofu](#using-opentofu) below.
+  arguments, which both tools added in 1.11. For OpenTofu, also read
+  [Using OpenTofu][using-tofu] below.
 - **An MXroute account and API key.** The provider authenticates with your
   server hostname, DirectAdmin username, and API key. Export them so the
   provider (and this guide's commands) can read them:
@@ -60,7 +60,7 @@ terraform {
   required_providers {
     mxroute = {
       source  = "harleypig/mxroute"
-      version = "~> 0.3"
+      version = "~> 1.0"
     }
   }
 }
@@ -170,14 +170,15 @@ you created.
 ## Next steps
 
 This guide covers the core three resources. The provider also manages
-[catch-all policy](email-management.md#catch-all), [spam settings and black- &
-white-lists](email-management.md#spam-filtering), domain pointers
-(`mxroute_pointer`), and reseller packages/users — see the
+[catch-all policy](email-management.md#catch-all),
+[spam settings and black- & white-lists](email-management.md#spam-filtering),
+domain pointers (`mxroute_pointer`), and reseller packages/users — see the
 [Email Management](email-management.md) guide and each resource's own page.
 
 [mx-quick]: https://docs.mxroute.com/docs/quick-setup.html
 [reg]: https://registry.terraform.io/providers/harleypig/mxroute/latest
 [rfc2142]: https://www.rfc-editor.org/rfc/rfc2142
+[using-tofu]: #using-opentofu
 [tofu]: https://opentofu.org
 [tofu-migrate]: https://opentofu.org/docs/intro/migration/migration-guide/
 [tofu-reg]: https://search.opentofu.org/provider/harleypig/mxroute/latest

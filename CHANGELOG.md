@@ -59,7 +59,8 @@ NOTES:
   2026-12-29 the MXroute API accepted every attempt to set it and ignored them
   all, so the attribute's description now says so.
 * The documentation now covers OpenTofu 1.11 or newer alongside Terraform. The
-  quick-start guide has a new section, *Using OpenTofu*.
+  quick-start guide has a new section, *Using OpenTofu*, and its example now
+  asks for version 1.x of the provider.
 
 ## 1.1.1
 
