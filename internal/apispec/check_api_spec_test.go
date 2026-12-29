@@ -19,6 +19,11 @@ const (
 	changedSpec  = "openapi: 3.0.3\ninfo:\n  title: New\n"
 	errorPage    = "<!DOCTYPE html>\n<html><body>Down for maintenance</body></html>\n"
 
+	// docsPage is an HTML page with a spec embedded in it.
+	docsPage = "\n<!DOCTYPE html>\n<script>\nconst spec = {\n\"openapi\": \"3.0.3\"\n}\n</script>\n"
+
+	bom = "\ufeff"
+
 	// keptFile is where the cases that pass -o keep the fetched copy.
 	keptFile = "kept.yaml"
 )
@@ -27,7 +32,7 @@ const (
 // 1 drift, 2 the check could not run.
 func TestCheckAPISpec(t *testing.T) {
 	// Fatal rather than Skip: a skipped run would read as a tested script.
-	for _, tool := range []string{"bash", "curl", "diff", "grep"} {
+	for _, tool := range []string{"bash", "curl", "diff", "grep", "head", "tr"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Fatalf("bin/check-api-spec needs %s: %v", tool, err)
 		}
@@ -131,6 +136,90 @@ func TestCheckAPISpec(t *testing.T) {
 			args:       []string{"-o", keptFile},
 			wantCode:   2,
 			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "HTML page with a spec embedded",
+			url:        srv.URL + "/docs-page",
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "JSON error envelope served with HTTP 200",
+			url:        srv.URL + "/json-error",
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "HTML after a long run of white space",
+			url:        srv.URL + "/padded-page",
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "HTML after white space and a byte-order mark",
+			url:        srv.URL + "/late-bom-page",
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "text that starts a line with openapi",
+			url:        srv.URL + "/text",
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "openapi key without a value",
+			url:        srv.URL + "/no-value",
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "nested openapi key",
+			url:        srv.URL + "/nested",
+			wantCode:   2,
+			wantStderr: "not an OpenAPI document",
+		},
+		{
+			name:       "space before the colon",
+			url:        srv.URL + "/spaced-colon",
+			wantCode:   1,
+			wantStdout: []string{"\n+openapi : 3.0.3\n"},
+		},
+		{
+			name:       "quoted version",
+			url:        srv.URL + "/quoted-version",
+			wantCode:   1,
+			wantStdout: []string{"\n+openapi: \"3.0.3\"\n"},
+		},
+		{
+			name:       "byte-order mark",
+			url:        srv.URL + "/bom",
+			wantCode:   1,
+			wantStdout: []string{"\n+" + bom + "openapi: 3.0.3\n"},
+		},
+		{
+			name:       "double-quoted key",
+			url:        srv.URL + "/double-quoted",
+			wantCode:   1,
+			wantStdout: []string{"\n+\"openapi\": 3.0.3\n"},
+		},
+		{
+			name:       "single-quoted key",
+			url:        srv.URL + "/single-quoted",
+			wantCode:   1,
+			wantStdout: []string{"\n+'openapi': 3.0.3\n"},
+		},
+		{
+			name:       "JSON on one line, keys sorted",
+			url:        srv.URL + "/json-compact",
+			wantCode:   1,
+			wantStdout: []string{`+{"info":{"title":"New"},"openapi":"3.0.3"}`},
+		},
+		{
+			name:       "indented JSON with a byte-order mark",
+			url:        srv.URL + "/json-indented",
+			wantCode:   1,
+			wantStdout: []string{"\n+  \"openapi\": \"3.0.3\",\n"},
 		},
 		{
 			name:             "failed fetch with stderr unwritable",
@@ -250,17 +339,29 @@ func newSpecServer(t *testing.T) *httptest.Server {
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("/same", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(snapshotSpec))
-	})
-
-	mux.HandleFunc("/changed", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(changedSpec))
-	})
-
-	mux.HandleFunc("/error-page", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(errorPage))
-	})
+	for path, body := range map[string]string{
+		"/same":           snapshotSpec,
+		"/changed":        changedSpec,
+		"/error-page":     errorPage,
+		"/docs-page":      docsPage,
+		"/json-error":     `{"success":false,"error":{"code":"SERVER_ERROR","message":"openapi: down"}}`,
+		"/padded-page":    strings.Repeat(" ", 600) + "<html>\nopenapi: 3.0.3\n</html>\n",
+		"/late-bom-page":  "\n" + bom + "<html>\nopenapi: 3.0.3\n</html>\n",
+		"/text":           "Service down.\nopenapi: is unavailable\n",
+		"/no-value":       "openapi:\n",
+		"/nested":         "info:\n  openapi: 3.0.3\n",
+		"/spaced-colon":   strings.Replace(snapshotSpec, "openapi:", "openapi :", 1),
+		"/quoted-version": strings.Replace(snapshotSpec, "3.0.3", `"3.0.3"`, 1),
+		"/bom":            bom + snapshotSpec,
+		"/double-quoted":  strings.Replace(snapshotSpec, "openapi", `"openapi"`, 1),
+		"/single-quoted":  strings.Replace(snapshotSpec, "openapi", "'openapi'", 1),
+		"/json-compact":   `{"info":{"title":"New"},"openapi":"3.0.3"}`,
+		"/json-indented":  bom + "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {}\n}\n",
+	} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		})
+	}
 
 	mux.HandleFunc("/empty", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("/not-found", http.NotFound)

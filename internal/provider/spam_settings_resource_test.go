@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
-	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 // TestAccSpamSettingsResource_highScoreValidator asserts the plan-time bound on
@@ -27,15 +26,6 @@ resource "mxroute_spam_settings" "test" {
 			},
 		},
 	})
-}
-
-// testAccCheckSpamSettingsDestroy confirms the resource is gone from state
-// after the test. Spam settings have no reset endpoint, so destroying the
-// resource only drops it from state; the domain's settings remain. The check
-// therefore verifies the resource is absent from Terraform state rather than
-// probing the API.
-func testAccCheckSpamSettingsDestroy(_ *terraform.State) error {
-	return nil
 }
 
 // skipSpamWriteKnownLimitation skips a spam-WRITE acceptance test. Every spam
@@ -67,7 +57,8 @@ func TestAccSpamSettingsResource(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testAccCheckSpamSettingsDestroy,
+		// Spam settings have no reset endpoint; they go when their domain does.
+		CheckDestroy: testAccCheckDomainDestroy(t, domain),
 		Steps: []resource.TestStep{
 			{
 				Config: testAccSpamSettingsResourceConfig(domain, 10),

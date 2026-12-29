@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 )
@@ -541,6 +543,154 @@ func TestDoErrorWithoutMessage(t *testing.T) {
 			t.Errorf("error = %v, want %q", err, want)
 		}
 	})
+}
+
+// A gateway in front of the API can fail with a page of its own, in place of
+// the API's envelope.
+func TestDoReportsStatusOfNonJSONError(t *testing.T) {
+	const page = "<html>\n<body>page-content</body>\n</html>"
+
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"400 HTML", http.StatusBadRequest, page, "mxroute API SERVER_ERROR (HTTP 400): Bad Request"},
+		{"502 HTML", http.StatusBadGateway, page, "mxroute API SERVER_ERROR (HTTP 502): Bad Gateway"},
+		{"503 HTML", http.StatusServiceUnavailable, page, "mxroute API SERVER_ERROR (HTTP 503): Service Unavailable"},
+		{"503 plain text", http.StatusServiceUnavailable, "page-content", "mxroute API SERVER_ERROR (HTTP 503): Service Unavailable"},
+		{"502 JSON of another shape", http.StatusBadGateway, `{"error":"page-content"}`, "mxroute API SERVER_ERROR (HTTP 502): Bad Gateway"},
+		{"status without a standard text", 520, page, "mxroute API SERVER_ERROR (HTTP 520): no further details in the response"},
+		{"404 HTML", http.StatusNotFound, page, "mxroute API SERVER_ERROR (HTTP 404): Not Found"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int
+
+			client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			})
+
+			err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("error = %v, want %q", err, tt.want)
+			}
+
+			// A page's 404 may be about the gateway, so it must not make a
+			// Read drop the resource from state.
+			if IsNotFound(err) {
+				t.Error("IsNotFound = true, want false")
+			}
+
+			if calls != 1 {
+				t.Errorf("calls = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+// The HTTP status decides when it contradicts the envelope.
+func TestDoErrorStatusWithSuccessEnvelope(t *testing.T) {
+	const body = `{"success":true,"data":{"ok":true}}`
+
+	t.Run("429 is retried", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var calls int
+
+			client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+
+				if calls == 1 {
+					w.Header().Set("Retry-After", "7")
+					w.WriteHeader(http.StatusTooManyRequests)
+				}
+
+				_, _ = w.Write([]byte(body))
+			})
+
+			start := time.Now()
+
+			if err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil); err != nil {
+				t.Fatalf("Do returned error after a retryable 429: %v", err)
+			}
+
+			if calls != 2 {
+				t.Errorf("calls = %d, want 2 (one 429 then one success)", calls)
+			}
+
+			if got, want := time.Since(start), 7*time.Second; got != want {
+				t.Errorf("waited %v, want %v", got, want)
+			}
+		})
+	})
+
+	for status, want := range map[int]string{
+		http.StatusBadRequest:          "mxroute API SERVER_ERROR (HTTP 400): Bad Request",
+		http.StatusInternalServerError: "mxroute API SERVER_ERROR (HTTP 500): Internal Server Error",
+	} {
+		t.Run(fmt.Sprintf("%d is an error", status), func(t *testing.T) {
+			client := newFakeClockClient(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(body))
+			})
+
+			err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+			if err == nil || err.Error() != want {
+				t.Errorf("error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// cutOffTransport answers with each status in turn, and a body that breaks off
+// before its end.
+type cutOffTransport struct {
+	statuses []int
+	calls    int
+}
+
+func (c *cutOffTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	status := c.statuses[c.calls]
+	c.calls++
+
+	body := io.MultiReader(strings.NewReader(`{"succ`), iotest.ErrReader(io.ErrUnexpectedEOF))
+
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(body)}, nil
+}
+
+func TestDoBodyCutOff(t *testing.T) {
+	tests := []struct {
+		name     string
+		statuses []int
+		want     string
+	}{
+		{"502", []int{502}, "mxroute API SERVER_ERROR (HTTP 502): Bad Gateway"},
+		{"429 is retried", []int{429, 502}, "mxroute API SERVER_ERROR (HTTP 502): Bad Gateway"},
+		{"200", []int{200}, "reading response body: unexpected EOF"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &cutOffTransport{statuses: tt.statuses}
+				client := NewClient(ClientConfig{HTTPClient: &http.Client{Transport: transport}})
+
+				err := client.Do(t.Context(), http.MethodGet, "/x", nil, nil)
+				if err == nil || err.Error() != tt.want {
+					t.Errorf("error = %v, want %q", err, tt.want)
+				}
+
+				if transport.calls != len(tt.statuses) {
+					t.Errorf("calls = %d, want %d", transport.calls, len(tt.statuses))
+				}
+			})
+		})
+	}
 }
 
 func TestErrorHelpers(t *testing.T) {
