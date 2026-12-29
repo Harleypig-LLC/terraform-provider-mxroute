@@ -63,7 +63,10 @@ Before running:
 
 You are asked to type the test domain, at the terminal, before anything
 contacts the account. Ctrl-C stops a check and still runs its cleanup; wait
-for that to finish. The script refuses to run when CI is set.
+for that to finish. A key pressed in the instant the spam cleanup starts may
+be missed, so if the next check starts, press it again. Do not leave a run
+paused with Ctrl-Z: that can pause the cleanup too. Resume it with `fg`.
+The script refuses to run when CI is set.
 
 Exit codes:
   0  every check reached a verdict and cleaned up
@@ -168,8 +171,13 @@ run_spam_tests() {
 #-----------------------------------------------------------------------------
 # Note a signal instead of ending on it. A trapped signal keeps its default
 # action in the checks themselves.
+#
+# The trap must run no simple command, and a plain assignment is one. Between
+# the forks of a pipeline, bash waits for the pipeline's first program after
+# such a command and takes over its exit status. If that program was
+# interrupted too, `set -e` then ends the script, before any cleanup.
 note_interrupts() {
-  trap 'interrupted=1' INT QUIT TERM HUP
+  trap '((interrupted = 1))' INT QUIT TERM HUP
 }
 
 #-----------------------------------------------------------------------------
