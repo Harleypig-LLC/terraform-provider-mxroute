@@ -47,6 +47,13 @@ BUG FIXES:
 * provider: a response with an HTTP error status is now always treated as a
   failure, even if its body says that the request succeeded. A rate-limited
   one (HTTP 429) is retried. Previously the provider took it as a success.
+* provider: a create, update or delete that follows a pause of about 5 seconds
+  in the same run should no longer fail with an error ending in `EOF`, such as
+  `POST /domains: Post "https://api.mxroute.com/domains": EOF`. The MXroute
+  API closes a connection that has been idle for about 5 seconds, and
+  previously the provider could send a change on one just as it closed. The
+  provider now stops using a connection that has been idle for 2 seconds and
+  opens a new one.
 
 NOTES:
 
