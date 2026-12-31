@@ -5,7 +5,7 @@ import (
 	"flag"
 	"log"
 
-	"github.com/harleypig/terraform-provider-mxroute/internal/provider"
+	"github.com/Harleypig-LLC/terraform-provider-mxroute/internal/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 )
 
@@ -26,7 +26,7 @@ func main() {
 		// TODO: Update this string with the published name of your provider.
 		// Also update the tfplugindocs generate command to either remove the
 		// -provider-name flag or set its value to the updated provider name.
-		Address: "registry.terraform.io/harleypig/mxroute",
+		Address: "registry.terraform.io/harleypig-llc/mxroute",
 		Debug:   debug,
 	}
 

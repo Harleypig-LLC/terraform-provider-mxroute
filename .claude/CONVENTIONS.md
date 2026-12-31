@@ -9,8 +9,8 @@ only what is specific to **this** repo.
 
 An MIT-licensed Terraform provider for MXroute email hosting, built on
 `terraform-plugin-framework` (protocol v6). Registry address
-`registry.terraform.io/harleypig/mxroute`; module
-`github.com/harleypig/terraform-provider-mxroute`.
+`registry.terraform.io/harleypig-llc/mxroute`; module
+`github.com/Harleypig-LLC/terraform-provider-mxroute`.
 
 ## Layout
 
@@ -221,7 +221,10 @@ whatever `terraform` comes next on `PATH`.
 - **Versioning:** semver `vX.Y.Z`, with the **MAJOR aligned to the MXroute
   API's major** (see *Versioning & tagging* below). A tag triggers the
   GoReleaser + GPG release that publishes to the Terraform Registry. Cut tags
-  with the `release-tag` skill (annotated, at the merge commit).
+  with the `release-tag` skill (annotated, at the merge commit). **Cut no tag
+  until the provider is set up under the Terraform Registry's `harleypig-llc`
+  namespace and submitted to the OpenTofu Registry as
+  `harleypig-llc/mxroute`** (#101 - move to Harleypig-LLC).
 
 ## Versioning & tagging
 

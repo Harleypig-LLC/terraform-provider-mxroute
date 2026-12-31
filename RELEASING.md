@@ -23,16 +23,28 @@ gpg --list-secret-keys --keyid-format=long      # note the KEYID
 The release workflow imports the key from two secrets:
 
 ```sh
-gh secret set GPG_PRIVATE_KEY --repo harleypig/terraform-provider-mxroute \
+gh secret set GPG_PRIVATE_KEY --repo Harleypig-LLC/terraform-provider-mxroute \
   < <(gpg --armor --export-secret-key <KEYID>)
-gh secret set PASSPHRASE --repo harleypig/terraform-provider-mxroute
+gh secret set PASSPHRASE --repo Harleypig-LLC/terraform-provider-mxroute
 ```
 
 ### 3. Register on the Terraform Registry
 
-- Sign in at <https://registry.terraform.io> with GitHub.
-- **Publish → Provider →** add `harleypig/terraform-provider-mxroute`.
-- Add the GPG **public** key: `gpg --armor --export <KEYID>`.
+The provider is published as `harleypig-llc/mxroute`. Its namespace is managed
+in [HCP Terraform][hcp], not on the registry website: once an HCP Terraform
+organization has claimed a namespace, [HCP Terraform is the only place to
+manage it][hcp-claim]. Only a member of the HCP Terraform organization's
+owners team can create or claim a namespace.
+
+1. Install the [Terraform Cloud GitHub App][hcp-app] on the `Harleypig-LLC`
+   GitHub organization, with access to `terraform-provider-mxroute`.
+2. In HCP Terraform, open **Registry → Public namespaces → New Namespace**,
+   choose `Harleypig-LLC`, and create or claim the namespace.
+3. In the namespace's **Settings**, choose [**New GPG Key**][hcp-key] and
+   paste the GPG **public** key: `gpg --armor --export <KEYID>`. A key belongs
+   to one namespace, so add it again for each new namespace.
+4. Back in the namespace, choose [**Publish**][hcp-publish], pick the provider
+   type, then select `Harleypig-LLC/terraform-provider-mxroute`.
 
 ### 4. Register on the OpenTofu Registry
 
@@ -40,9 +52,11 @@ The OpenTofu Registry takes submissions as GitHub issues on
 [opentofu/registry][tofu-submit]. Its README links the forms and asks that
 they be filled in on the website, not through the `gh` CLI or the API.
 
-- Submit the provider with the *Submit new Provider* form.
+- Submit `Harleypig-LLC/terraform-provider-mxroute` with the *Submit new
+  Provider* form.
 - Submit the same GPG **public** key with the *Submit new Provider Signing
-  Key* form.
+  Key* form, for the namespace `Harleypig-LLC`. The form requires your
+  membership of the GitHub organization to be public.
 
 ## Cutting a release
 
@@ -63,9 +77,15 @@ short:
 - **Note the targeted API version** in the release — a `Compatibility: targets
   MXroute API 1.x` line.
 
-**Do not tag before there is releasable code** — a version published to the
-Terraform Registry cannot be unpublished, and the OpenTofu Registry [removes
-one only in exceptional cases][tofu-policy].
+**Do not tag before there is releasable code** — the Terraform Registry
+[deletes a version][hcp-delete] only in its first 48 hours or while its
+downloads are low, and the OpenTofu Registry [removes one only in exceptional
+cases][tofu-policy].
+
+**Do not tag `v1.2.0` until the new address is ready.** It is the first
+release at `harleypig-llc/mxroute`, so the provider must first be set up there
+on the Terraform Registry and submitted to the OpenTofu Registry (*One-time
+setup*, steps 3 and 4).
 
 1. Merge the work to `master`; ensure CI is green.
 2. Cut an **annotated** tag at the merge commit and push it (use the
@@ -81,7 +101,21 @@ one only in exceptional cases][tofu-policy].
    either registry: the Terraform Registry ingests the new version from the
    release, and the OpenTofu Registry finds it with a scheduled job that looks
    for new releases.
-4. Check that both registries list the new version.
+4. Check that both registries list the new version. Each publishes its version
+   list for the provider:
+
+   ```sh
+   for host in registry.terraform.io registry.opentofu.org; do
+     echo "$host"
+     curl -fsS "https://$host/v1/providers/harleypig-llc/mxroute/versions" |
+       jq -r '.versions[].version' | sort -V
+   done
+   ```
+
+   A 404 means that the registry does not have the provider at that address.
+   If the Terraform Registry has the provider but not the new version, open
+   the namespace in HCP Terraform and choose [**Resync**][hcp-resync] from the
+   provider's **…** menu.
 
 ## Artifacts (per `vX.Y.Z` tag)
 
@@ -92,6 +126,13 @@ GoReleaser produces:
 - `terraform-provider-mxroute_<ver>_SHA256SUMS`
 - `terraform-provider-mxroute_<ver>_SHA256SUMS.sig` (GPG detached signature)
 
+[hcp]: https://app.terraform.io
+[hcp-app]: https://developer.hashicorp.com/terraform/cloud-docs/vcs/github-app
+[hcp-claim]: https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/organizations/public-namespace/create_or_claim
+[hcp-delete]: https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/organizations/public-namespace/artifacts#deletion-requirements
+[hcp-key]: https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/organizations/public-namespace/manage#manage-gpg-keys
+[hcp-publish]: https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/organizations/public-namespace/artifacts#publish-artifacts
+[hcp-resync]: https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/organizations/public-namespace/artifacts#resync-artifacts
 [registry]: https://registry.terraform.io
 [tofu-policy]: https://github.com/opentofu/registry/blob/main/POLICY.md#version-immutability
 [tofu-registry]: https://search.opentofu.org

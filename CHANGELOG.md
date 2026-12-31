@@ -2,6 +2,21 @@
 
 Compatibility: targets MXroute API 1.x.
 
+NEW PROVIDER ADDRESS:
+
+* The provider moves from `harleypig/mxroute` to `harleypig-llc/mxroute` on
+  both the Terraform and OpenTofu registries, and this is the first release at
+  the new address. To upgrade, change `source` to `"harleypig-llc/mxroute"` in
+  your configuration and in every module of yours that names the provider. If
+  you also set a `version` there, make sure it allows 1.2.0 or later: a
+  constraint such as `~> 1.1.0` does not. Next, if you already have state, run
+  `terraform state replace-provider harleypig/mxroute harleypig-llc/mxroute`
+  (with OpenTofu, `tofu state replace-provider` and the same two addresses).
+  Finish with `terraform init` or `tofu init`. The old address keeps the
+  versions it already has: up to 1.0.0 on the Terraform Registry and up to
+  1.1.1 on the OpenTofu Registry. Your MXroute account is not touched by the
+  move, and resource names and settings stay the same.
+
 SECURITY:
 
 * provider: redirects are no longer followed. Previously, if the API address,
