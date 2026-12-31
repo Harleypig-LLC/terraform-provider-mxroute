@@ -1,13 +1,5 @@
 # terraform-provider-mxroute
 
-> [!IMPORTANT]
-> **This provider is moving to the `Harleypig-LLC` organization
-> ([#101][move]). You do not need to do anything yet:** `harleypig/mxroute`
-> keeps working. After the move, set `source = "harleypig-llc/mxroute"` and run
-> `terraform state replace-provider harleypig/mxroute harleypig-llc/mxroute`.
-> The Terraform Registry has versions up to 1.0.0 only; the next release is
-> planned for the new address.
-
 A [Terraform](https://www.terraform.io) and [OpenTofu](https://opentofu.org)
 provider for [MXroute](https://mxroute.com) email hosting, built on the
 [terraform-plugin-framework][fw]. It manages MXroute domains, mailboxes,
@@ -15,7 +7,43 @@ forwarders, pointers, and spam settings through the MXroute REST API
 (`api.mxroute.com`).
 
 > **Status: stable (1.x).** Targets MXroute API 1.x. Published on the Terraform
-> and OpenTofu registries as `harleypig/mxroute`.
+> and OpenTofu registries as `harleypig-llc/mxroute` from version 1.2.0, and
+> as `harleypig/mxroute` before that.
+
+## New provider address
+
+The provider's registry address changes from `harleypig/mxroute` to
+`harleypig-llc/mxroute`. Version 1.2.0 is the first release at the new
+address. Until it is released, nothing can be installed from there, so stay on
+`harleypig/mxroute`, which keeps working.
+
+To upgrade to 1.2.0 or later:
+
+1. Change `source` in your configuration, and in every module of yours that
+   names the provider:
+
+   ```hcl
+   source = "harleypig-llc/mxroute" # was "harleypig/mxroute"
+   ```
+
+   If you also set a `version` there, make sure it allows 1.2.0 or later: a
+   constraint such as `~> 1.1.0` does not.
+
+2. If you already have state, point it at the new address:
+
+   ```sh
+   terraform state replace-provider harleypig/mxroute harleypig-llc/mxroute
+   ```
+
+   With OpenTofu, run `tofu state replace-provider` with the same two
+   addresses.
+
+3. Run `terraform init` (or `tofu init`) to install the provider from the new
+   address.
+
+Your MXroute account is not touched by any of this, and resource names and
+settings stay the same. The old address keeps the versions it already has: up
+to 1.0.0 on the Terraform Registry and up to 1.1.1 on the OpenTofu Registry.
 
 ## Why
 
@@ -62,4 +90,3 @@ the provider's resources and data sources.
 [MIT](LICENSE).
 
 [fw]: https://github.com/hashicorp/terraform-plugin-framework
-[move]: https://github.com/harleypig/terraform-provider-mxroute/issues/101

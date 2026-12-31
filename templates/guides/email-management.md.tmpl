@@ -2,16 +2,16 @@
 page_title: "Email Management"
 description: |-
   Manage mailboxes, forwarders, catch-all policy, and spam filtering on an
-  MXroute domain with the harleypig/mxroute provider's resources.
+  MXroute domain with the harleypig-llc/mxroute provider's resources.
 ---
 
 # Email Management
 
 Manage the day-to-day mail objects on an MXroute domain — **mailboxes**,
 **forwarders**, **catch-all policy**, and **spam filtering** — with the
-`harleypig/mxroute` provider. It covers the same ground as MXroute's [Email
-Accounts][mx-accounts], [Email Forwarders][mx-forwarders], and [Expert Spam
-Filtering][mx-esf] guides, as Terraform.
+`harleypig-llc/mxroute` provider. It covers the same ground as MXroute's
+[Email Accounts][mx-accounts], [Email Forwarders][mx-forwarders], and [Expert
+Spam Filtering][mx-esf] guides, as Terraform.
 
 New to the provider? Start with the [Quick Start](quick-start.md) — it
 configures the provider (installed from the Terraform or OpenTofu registry)
@@ -146,9 +146,9 @@ it rejects unauthenticated mail arriving from suspicious IP ranges (botnets,
 compromised networks) at the SMTP level, and is enabled by default
 ([MXroute: Expert Spam Filtering][mx-esf]).
 
-ESF is **not exposed by the `harleypig/mxroute` provider**, so **it does not
-manage it**. Toggle it in the DirectAdmin panel (Spam Filters → Advanced), and
-request whitelist exceptions for legitimately-blocked senders at
+ESF is **not exposed by the `harleypig-llc/mxroute` provider**, so **it does
+not manage it**. Toggle it in the DirectAdmin panel (Spam Filters → Advanced),
+and request whitelist exceptions for legitimately-blocked senders at
 <https://esf.mxroute.com>. It is independent of the SpamAssassin scoring above
 — changing `high_score` does not affect ESF, and vice versa.
 

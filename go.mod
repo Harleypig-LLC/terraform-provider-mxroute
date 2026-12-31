@@ -1,4 +1,4 @@
-module github.com/harleypig/terraform-provider-mxroute
+module github.com/Harleypig-LLC/terraform-provider-mxroute
 
 go 1.26.12
 

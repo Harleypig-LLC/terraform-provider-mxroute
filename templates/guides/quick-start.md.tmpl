@@ -2,15 +2,15 @@
 page_title: "Quick Start"
 description: |-
   Stand up an MXroute domain with a mailbox and a forwarder using the
-  harleypig/mxroute provider's resources directly.
+  harleypig-llc/mxroute provider's resources directly.
 ---
 
 # Quick Start
 
 Stand up a working MXroute domain — with a mailbox and a forwarder — using the
-`harleypig/mxroute` provider. It mirrors MXroute's own [Quick Setup][mx-quick]
-(add a domain → create accounts → connect a client), expressed as Terraform
-resources.
+`harleypig-llc/mxroute` provider. It mirrors MXroute's own [Quick
+Setup][mx-quick] (add a domain → create accounts → connect a client),
+expressed as Terraform resources.
 
 **Scope — read this first.** This provider manages the **MXroute account
 side** (the domain, mailboxes, forwarders, …) through the MXroute API. It does
@@ -50,8 +50,10 @@ guide][tofu-migrate]. It starts with backing up your state.
 ## 1. Configure the provider
 
 The provider is published to the [Terraform Registry][reg] and the [OpenTofu
-Registry][tofu-reg], so `terraform init` (or `tofu init`) installs it
-automatically from the version constraint in your configuration.
+Registry][tofu-reg]. `terraform init` (or `tofu init`) installs it
+automatically from the version constraint in your configuration. The address
+below is for version 1.2.0 and later. Earlier versions are at the old address,
+`harleypig/mxroute`; the [README][moved] has the steps for switching.
 
 ```hcl
 terraform {
@@ -59,7 +61,7 @@ terraform {
 
   required_providers {
     mxroute = {
-      source  = "harleypig/mxroute"
+      source  = "harleypig-llc/mxroute"
       version = "~> 1.0"
     }
   }
@@ -175,11 +177,12 @@ This guide covers the core three resources. The provider also manages
 domain pointers (`mxroute_pointer`), and reseller packages/users — see the
 [Email Management](email-management.md) guide and each resource's own page.
 
+[moved]: https://github.com/Harleypig-LLC/terraform-provider-mxroute#new-provider-address
 [mx-quick]: https://docs.mxroute.com/docs/quick-setup.html
-[reg]: https://registry.terraform.io/providers/harleypig/mxroute/latest
+[reg]: https://registry.terraform.io/providers/harleypig-llc/mxroute/latest
 [rfc2142]: https://www.rfc-editor.org/rfc/rfc2142
 [using-tofu]: #using-opentofu
 [tofu]: https://opentofu.org
 [tofu-migrate]: https://opentofu.org/docs/intro/migration/migration-guide/
-[tofu-reg]: https://search.opentofu.org/provider/harleypig/mxroute/latest
+[tofu-reg]: https://search.opentofu.org/provider/harleypig-llc/mxroute/latest
 [tofu-wo]: https://opentofu.org/docs/language/ephemerality/write-only-attributes/

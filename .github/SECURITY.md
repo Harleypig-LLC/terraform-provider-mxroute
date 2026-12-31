@@ -12,7 +12,7 @@ before reporting.
 issues.**
 
 Report privately through GitHub's
-[security advisories](https://github.com/harleypig/terraform-provider-mxroute/security/advisories/new)
+[security advisories](https://github.com/Harleypig-LLC/terraform-provider-mxroute/security/advisories/new)
 ("Report a vulnerability"). Include a description, reproduction steps, and the
 affected version. You'll get an acknowledgement, and a fix and disclosure will
 be coordinated with you.
