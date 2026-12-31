@@ -1,11 +1,13 @@
 package provider
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -311,6 +313,57 @@ func TestNewClientLeavesInjectedClientUnchanged(t *testing.T) {
 	}
 }
 
+// wrappedTransport returns the *http.Transport inside client's
+// noRedirectTransport.
+func wrappedTransport(t *testing.T, client *Client) *http.Transport {
+	t.Helper()
+
+	wrapper, ok := client.httpClient.Transport.(noRedirectTransport)
+	if !ok {
+		t.Fatalf("transport is %T, want noRedirectTransport", client.httpClient.Transport)
+	}
+
+	transport, ok := wrapper.next.(*http.Transport)
+	if !ok {
+		t.Fatalf("wrapped transport is %T, want *http.Transport", wrapper.next)
+	}
+
+	return transport
+}
+
+func TestNewClientDefaultTransport(t *testing.T) {
+	client := NewClient(ClientConfig{})
+
+	if client.httpClient.Timeout != defaultTimeout {
+		t.Errorf("client timeout = %v, want %v", client.httpClient.Timeout, defaultTimeout)
+	}
+
+	transport := wrappedTransport(t, client)
+
+	shared, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		t.Fatalf("http.DefaultTransport is %T, want *http.Transport", http.DefaultTransport)
+	}
+
+	if transport.Proxy == nil {
+		t.Error("Proxy is nil, so the proxy environment variables are ignored")
+	}
+
+	if transport.TLSHandshakeTimeout != shared.TLSHandshakeTimeout {
+		t.Errorf("TLSHandshakeTimeout = %v, want %v", transport.TLSHandshakeTimeout, shared.TLSHandshakeTimeout)
+	}
+
+	if transport == shared {
+		t.Error("the client uses http.DefaultTransport itself, want a copy")
+	}
+
+	// Compared with the provider's value, not with one read before NewClient:
+	// an earlier test's NewClient would already have changed that one.
+	if shared.IdleConnTimeout == idleConnTimeout {
+		t.Errorf("NewClient set http.DefaultTransport's IdleConnTimeout to %v", idleConnTimeout)
+	}
+}
+
 func TestNewClientDefaults(t *testing.T) {
 	client := NewClient(ClientConfig{Server: "s", Username: "u", APIKey: "k"})
 	if client.baseURL != defaultBaseURL {
@@ -324,6 +377,128 @@ func TestNewClientDefaults(t *testing.T) {
 	trimmed := NewClient(ClientConfig{BaseURL: "https://example.test/"})
 	if trimmed.baseURL != "https://example.test" {
 		t.Errorf("baseURL = %q, want trailing slash trimmed", trimmed.baseURL)
+	}
+}
+
+// idleClosingServer is an API whose connections close after sitting idle for
+// idleTimeout. The close is modeled from the client's side of the race: a
+// request that arrives too late is read but never answered, as when it crosses
+// the server's close on the wire. It serves in-memory pipes, because a real
+// socket would stop synctest's fake clock from advancing.
+type idleClosingServer struct {
+	idleTimeout time.Duration
+	dials       atomic.Int32
+	answered    atomic.Int32
+}
+
+func (s *idleClosingServer) dial(context.Context, string, string) (net.Conn, error) {
+	s.dials.Add(1)
+
+	clientEnd, serverEnd := net.Pipe()
+
+	go s.serve(serverEnd)
+
+	return clientEnd, nil
+}
+
+func (s *idleClosingServer) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+
+	reader := bufio.NewReader(conn)
+	idleSince := time.Now()
+
+	for {
+		req, err := http.ReadRequest(reader)
+		if err != nil {
+			return
+		}
+
+		_, _ = io.Copy(io.Discard, req.Body)
+
+		if time.Since(idleSince) >= s.idleTimeout {
+			return
+		}
+
+		s.answered.Add(1)
+
+		if _, err := io.WriteString(conn, "HTTP/1.1 204 No Content\r\n\r\n"); err != nil {
+			return
+		}
+
+		idleSince = time.Now()
+	}
+}
+
+func TestDoWriteAfterIdleGap(t *testing.T) {
+	const serverIdleTimeout = 5 * time.Second // what api.mxroute.com advertises
+
+	// The injected client has the idle timeout the provider used to run with. Its
+	// failure shows that the server reproduces the race, and that a caller's
+	// transport is used as given.
+	injected := &http.Client{Transport: &http.Transport{IdleConnTimeout: 90 * time.Second}}
+
+	tests := []struct {
+		name       string
+		httpClient *http.Client
+		method     string
+		gap        time.Duration
+		wantDials  int32
+		wantEOF    bool
+	}{
+		{"default client reuses a fresh connection", nil, http.MethodPost, time.Second, 1, false},
+		{"default client POST well before the close", nil, http.MethodPost, 3 * time.Second, 2, false},
+		{"default client POST just before the close", nil, http.MethodPost, serverIdleTimeout - time.Millisecond, 2, false},
+		{"default client POST at the close", nil, http.MethodPost, serverIdleTimeout, 2, false},
+		{"default client PATCH at the close", nil, http.MethodPatch, serverIdleTimeout, 2, false},
+		{"default client DELETE at the close", nil, http.MethodDelete, serverIdleTimeout, 2, false},
+		{"injected long-idle client POST at the close", injected, http.MethodPost, serverIdleTimeout, 1, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := &idleClosingServer{idleTimeout: serverIdleTimeout}
+				client := NewClient(ClientConfig{BaseURL: "http://mxroute.test", HTTPClient: tt.httpClient})
+
+				// A clone, so that a shared transport is never redirected here.
+				transport := wrappedTransport(t, client).Clone()
+				transport.Proxy = nil
+				transport.DialContext = server.dial
+				client.httpClient.Transport = noRedirectTransport{transport}
+
+				defer transport.CloseIdleConnections()
+
+				const path = "/domains/example.com/pointers"
+
+				if err := client.Do(t.Context(), http.MethodGet, path, nil, nil); err != nil {
+					t.Fatalf("first request: %v", err)
+				}
+
+				time.Sleep(tt.gap)
+
+				err := client.Do(t.Context(), tt.method, path, map[string]string{"pointer": "example.net"}, nil)
+
+				wantAnswered := int32(2)
+
+				if tt.wantEOF {
+					wantAnswered = 1
+
+					if !errors.Is(err, io.EOF) {
+						t.Errorf("error = %v, want EOF", err)
+					}
+				} else if err != nil {
+					t.Errorf("%s after %v idle: %v", tt.method, tt.gap, err)
+				}
+
+				if got := server.dials.Load(); got != tt.wantDials {
+					t.Errorf("connections = %d, want %d", got, tt.wantDials)
+				}
+
+				if got := server.answered.Load(); got != wantAnswered {
+					t.Errorf("requests answered = %d, want %d", got, wantAnswered)
+				}
+			})
+		})
 	}
 }
 

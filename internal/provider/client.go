@@ -21,6 +21,11 @@ const (
 
 	// defaultTimeout bounds a single API request.
 	defaultTimeout = 30 * time.Second
+
+	// idleConnTimeout is how long the default client keeps an unused
+	// connection. It must stay well below the API's own keep-alive timeout of
+	// 5 seconds; newDefaultTransport says why.
+	idleConnTimeout = 2 * time.Second
 )
 
 // MXroute API error codes — the "code" field of a failed envelope.
@@ -90,7 +95,7 @@ func NewClient(cfg ClientConfig) *Client {
 		baseURL = defaultBaseURL
 	}
 
-	httpClient := http.Client{Timeout: defaultTimeout}
+	httpClient := http.Client{Timeout: defaultTimeout, Transport: newDefaultTransport()}
 	if cfg.HTTPClient != nil {
 		httpClient = *cfg.HTTPClient
 	}
@@ -111,6 +116,23 @@ func NewClient(cfg ClientConfig) *Client {
 
 		domainChangeSlot: make(chan struct{}, 1),
 	}
+}
+
+// newDefaultTransport returns http.DefaultTransport's settings with a
+// connection pool that drops an idle connection before the API does. A
+// request sent just as the server closes its connection fails with EOF, and
+// nothing shows whether the API acted on it. net/http therefore re-sends only
+// methods such as GET, and a POST, PATCH or DELETE would fail the run.
+func newDefaultTransport() http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+
+	transport := base.Clone()
+	transport.IdleConnTimeout = idleConnTimeout
+
+	return transport
 }
 
 // noRedirectTransport removes the Location header from every redirect, which
